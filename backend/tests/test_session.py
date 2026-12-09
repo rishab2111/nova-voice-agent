@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
@@ -16,7 +17,7 @@ class FakeSTT:
 
     async def transcribe(self, pcm: bytes) -> str:
         if pcm.startswith(b"SAY:"):  # lets tests choose what was "heard"
-            return pcm[4:].decode()
+            return pcm[4:].split(b"\0")[0].decode()  # NUL padding = silence
         return "what time is it" if pcm else ""
 
 
@@ -31,11 +32,15 @@ class FakeTTS:
 class FakeAgent:
     def __init__(self):
         self.calls: list[tuple[str, str | None]] = []
+        self.tool_gate_open: list[bool] = []  # was the gate open when the tool would run?
 
-    async def run_turn(self, history, text, ctx, memory_context=None):
+    async def run_turn(self, history, text, ctx, memory_context=None, tool_gate=None):
         self.calls.append((text, memory_context))
         history.append({"role": "user", "content": text})
         yield TextDelta("Let me check, one moment. ")
+        if tool_gate is not None:
+            self.tool_gate_open.append(tool_gate.is_set())
+            await tool_gate.wait()
         yield ToolStart("get_datetime", {}, "t1")
         yield ToolEnd("get_datetime", "t1", "Tuesday 10:00", False)
         for word in "It is ten in the morning on Tuesday. Anything else?".split(" "):
@@ -45,7 +50,7 @@ class FakeAgent:
 
 
 class SlowAgent:
-    async def run_turn(self, history, text, ctx, memory_context=None):
+    async def run_turn(self, history, text, ctx, memory_context=None, tool_gate=None):
         yield TextDelta("This is a long answer that keeps going, ")
         await asyncio.sleep(10)
         yield TextDelta("never reached.")
@@ -151,3 +156,71 @@ def test_relevant_memories_are_recalled_into_the_turn(tmp_path):
     assert any(m["type"] == "recall" for m in msgs)
     assert "Friday at 9am" in agent.calls[0][1]
     assert "recall" in msgs[-1]["metrics"]
+
+
+# ---------------------------------------------------------------- Phase 4: speculation + partials
+PAD = b"\0" * 12_000  # ~375 ms of "audio"
+
+
+def test_speculative_turn_commits_at_endpoint():
+    agent = FakeAgent()
+    with make_client(agent).websocket_connect("/ws") as ws:
+        ws.receive_text()
+        ws.send_text(json.dumps({"type": "speech_start"}))
+        ws.send_bytes(b"SAY:what time is it" + PAD)
+        ws.send_text(json.dumps({"type": "pause"}))
+        time.sleep(0.3)  # Claude starts while the endpoint wait is still running...
+        assert agent.calls == [("what time is it", None)]
+        assert agent.tool_gate_open == [False]  # ...but no tool may run before commit
+        ws.send_text(json.dumps({"type": "speech_end"}))
+        msgs = collect_until(ws, "turn_end")
+
+    assert len(agent.calls) == 1  # the speculative run was adopted, not repeated
+    assert [m["text"] for m in msgs if m["type"] == "transcript"] == ["what time is it"]
+    assert msgs[-1]["metrics"].get("speculative") == 1.0
+    assert [m["text"] for m in msgs if m["type"] == "audio"][0] == "Let me check, one moment."
+    assert any(m["type"] == "tool" for m in msgs)
+
+
+def test_resumed_speech_discards_the_guess():
+    agent = FakeAgent()
+    with make_client(agent).websocket_connect("/ws") as ws:
+        ws.receive_text()
+        ws.send_text(json.dumps({"type": "speech_start"}))
+        ws.send_bytes(b"SAY:what time is it" + PAD)
+        ws.send_text(json.dumps({"type": "pause"}))
+        time.sleep(0.3)
+        ws.send_text(json.dumps({"type": "resume"}))  # the user kept talking
+        ws.send_bytes(PAD)
+        ws.send_text(json.dumps({"type": "speech_end"}))
+        msgs = collect_until(ws, "turn_end")
+
+    assert len(agent.calls) == 2  # stale guess cancelled, real turn ran fresh
+    assert "speculative" not in msgs[-1]["metrics"]
+    assert agent.tool_gate_open == [False]  # the cancelled guess never reached a tool
+
+
+def test_pause_without_wake_word_does_not_call_the_llm():
+    agent = FakeAgent()
+    with make_client(agent).websocket_connect("/ws") as ws:
+        ws.receive_text()
+        ws.send_text(json.dumps({"type": "config", "wake_word": True}))
+        collect_until(ws, "wake")
+        ws.send_text(json.dumps({"type": "speech_start"}))
+        ws.send_bytes(b"SAY:so anyway the price was fine" + PAD)
+        ws.send_text(json.dumps({"type": "pause"}))
+        time.sleep(0.2)
+        ws.send_text(json.dumps({"type": "speech_end"}))
+        assert collect_until(ws, "ignored")[-1]["text"] == "so anyway the price was fine"
+    assert agent.calls == []
+
+
+def test_live_partial_transcripts_while_speaking():
+    with make_client(FakeAgent()).websocket_connect("/ws") as ws:
+        ws.receive_text()
+        ws.send_text(json.dumps({"type": "speech_start"}))
+        ws.send_bytes(b"SAY:remind me to call mom" + PAD * 2)  # > 600 ms
+        partial = collect_until(ws, "partial")[-1]
+        assert partial["text"] == "remind me to call mom"
+        ws.send_text(json.dumps({"type": "speech_end"}))
+        collect_until(ws, "turn_end")

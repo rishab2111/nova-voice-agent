@@ -15,6 +15,12 @@ FIRST_AUDIO_SECONDS = Histogram(
 )
 TURNS = Counter("nova_turns_total", "Completed conversation turns", ["outcome"])
 TOOL_CALLS = Counter("nova_tool_calls_total", "Tool invocations", ["tool", "status"])
+SPECULATION = Counter(
+    "nova_speculation_total",
+    "Speculative turns started at a pause",
+    ["outcome"],  # hit | miss | cancelled
+)
+PARTIALS = Counter("nova_stt_partials_total", "Live partial transcripts sent")
 
 
 @dataclass

@@ -3,11 +3,19 @@
 import { useEffect, useRef } from "react";
 import type { ChatMessage } from "@/lib/voice-client";
 
-export function Transcript({ messages, name }: { messages: ChatMessage[]; name: string }) {
+export function Transcript({
+  messages,
+  name,
+  partial,
+}: {
+  messages: ChatMessage[];
+  name: string;
+  partial?: string;
+}) {
   const end = useRef<HTMLDivElement>(null);
   useEffect(() => {
     end.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages]);
+  }, [messages, partial]);
 
   return (
     <section className="panel flex min-h-0 flex-1 flex-col">
@@ -59,6 +67,14 @@ export function Transcript({ messages, name }: { messages: ChatMessage[]; name: 
               </div>
             </div>
           ),
+        )}
+        {partial && (
+          <div className="flex justify-end" title="Live transcript while you speak">
+            <div className="max-w-[85%] rounded-2xl rounded-br-sm border border-dashed border-cyan-500/30 px-3 py-2 text-sm italic text-cyan-100/60">
+              {partial}
+              <span className="ml-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-300 align-middle" />
+            </div>
+          </div>
         )}
         <div ref={end} />
       </div>

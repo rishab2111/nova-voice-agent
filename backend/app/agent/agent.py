@@ -101,12 +101,17 @@ class Agent:
         user_text: str,
         ctx: ToolContext,
         memory_context: str | None = None,
+        tool_gate: asyncio.Event | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Append the user turn to `history`, stream the reply, run tools, repeat.
 
         `history` is only ever appended to (never edited), which keeps the prompt
         cache warm and the conversation valid for thinking-block replay. If the
         turn is cancelled (barge-in), it is closed off with a valid message.
+
+        `tool_gate` supports speculative execution: the model may start streaming
+        before the user has provably finished speaking, but no local tool runs
+        until the gate is set (the turn is committed).
         """
         now = datetime.now().astimezone().strftime("%A %d %B %Y, %I:%M %p")
         history.append(
@@ -167,6 +172,8 @@ class Agent:
                     history.append(_error_results(tool_uses, "Tool input was truncated; not executed."))
                     continue
 
+                if tool_gate is not None:
+                    await tool_gate.wait()  # speculative turn: side effects only after commit
                 for b in tool_uses:
                     yield ToolStart(b.name, b.input, b.id)
                 results = await asyncio.gather(*(self._run_tool(b.name, b.input, ctx) for b in tool_uses))

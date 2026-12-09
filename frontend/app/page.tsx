@@ -148,7 +148,7 @@ export default function Home() {
         </div>
 
         <div className="flex min-h-0 flex-col gap-4">
-          <Transcript messages={snap.messages} name={name} />
+          <Transcript messages={snap.messages} name={name} partial={snap.partial} />
           <form
             className="flex gap-2"
             onSubmit={(e) => {

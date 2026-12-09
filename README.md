@@ -32,6 +32,8 @@ The architecture is built around one number: **time from when you stop talking t
 | **"Say something before a tool call" prompting** | `app/agent/prompts.py` | The user hears "Opening it now" before the tool even runs |
 | **Connection prewarm, prompt caching, low effort** | `app/agent/agent.py` | No TLS handshake on turn 1; cached system + tools prefix |
 | **ORT thread-spinning disabled** | `app/voice/tts.py` | Stopped TTS threads stealing CPU from Whisper (STT went from 471 to 328 ms) |
+| **Speculative turns** (pause → transcribe + start Claude before the endpoint) | `session.py`, `lib/vad.ts` | STT and the LLM request overlap the 550 ms end-of-speech wait: endpoint → transcript went from **353 ms to 3 ms** |
+| **Live partial transcripts** on a second Whisper worker | `session.py`, `voice/stt.py` | Captions while you talk, without delaying the pass you're waiting for |
 | **Instant barge-in** | VAD → `speech_start` → task cancel | Talking over NOVA stops audio and cancels the LLM, tools and TTS |
 
 ### Measured (Windows laptop, CPU only, `python -m scripts.bench_voice`)
@@ -41,8 +43,23 @@ The architecture is built around one number: **time from when you stop talking t
 | Speech → text (Whisper base.en, int8) | **328 ms** | 337 ms |
 | Sentence → audio (Kokoro int8) | **631 ms** | 714 ms |
 | Sentence → audio (edge-tts, cloud), for comparison | 1790 ms | 4572 ms |
+| Endpoint → transcript, baseline (`python -m scripts.bench_speculation`) | 353 ms | 454 ms |
+| Endpoint → transcript, **speculative** | **3 ms** | 25 ms |
 
 Speech recognition was 100% accurate on the benchmark phrases. End-to-end "you stop → NOVA speaks" is shown live in the UI's latency panel (p50/p90, split into STT / memory recall / LLM first token / TTS) and exported as Prometheus histograms at `/metrics`.
+
+## Speculative turns (Phase 4)
+
+A voice agent has to wait for silence before it knows you're done, which is the 550 ms "endpoint wait". NOVA doesn't sit idle during it:
+
+1. **Live captions.** While you talk, a second Whisper worker transcribes the audio so far every ~600 ms and streams `partial` captions to the UI.
+2. **Pause → guess.** After 200 ms of quiet, the browser VAD sends `pause`. The server transcribes the utterance, runs the wake-word gate and memory recall, and **starts the Claude request on a copy of the conversation**. Streamed tokens are buffered.
+3. **Endpoint → commit.** If the endpoint fires with no new speech, everything after the pause was silence, so the pause transcript *is* the final one. The turn is committed instantly: the buffered tokens go straight to TTS and the branch becomes the real history.
+4. **Resume → discard.** If you keep talking, the client sends `resume`. The guess is cancelled and the normal path runs on the full utterance.
+
+**Safety:** a speculative turn can stream text, but **no local tool runs until commit** (`tool_gate` in `agent.py`). An action you never finished asking for can't fire. Approvals for guarded MCP tools are also only checked at commit. Tests cover adoption, discard on resume, the tool gate and wake-word interaction.
+
+Measured with real speech played in real time (`scripts/bench_speculation.py`, 5 phrases, CPU): **endpoint → transcript 353 ms → 3 ms (median)**, identical transcripts. The Claude request is already in flight before the endpoint, so its first-token time overlaps the wait too. Speculation costs an extra (cancelled) API call only when you pause mid-sentence and carry on. Turn it off with `NOVA_SPECULATIVE=false`.
 
 ## Long-term memory (RAG)
 
@@ -129,6 +146,7 @@ Try: *"Open YouTube"* · *"Set a one minute timer for tea"* · *"How's my batter
 | Command | What it does |
 |---|---|
 | `python -m scripts.bench_voice` | Benchmarks STT and TTS latency (p50/p90) |
+| `python -m scripts.bench_speculation` | Real-time playback benchmark: speculative vs baseline endpoint latency |
 | `python -m scripts.e2e_probe "open youtube"` | Speaks to a running server over WebSocket and prints a timed event log |
 | `pytest -q` / `ruff check .` | Tests / lint |
 
@@ -175,13 +193,13 @@ frontend/
 
 | Direction | Message |
 |---|---|
-| client → server | binary PCM16 frames (16 kHz mono, 20 ms) · `speech_start` · `speech_end` · `text` · `interrupt` · `reset` · `config` (wake word) · `playback_done` |
-| server → client | `ready` · `state` · `transcript` · `assistant_delta` · `audio` (seq-ordered clips) · `tool` (start/end) · `turn_end` (latency metrics) · `interrupted` · `notification` · `error` · `recall` · `wake` · `ignored` |
+| client → server | binary PCM16 frames (16 kHz mono, 20 ms) · `speech_start` · `speech_end` · `text` · `interrupt` · `reset` · `pause` / `resume` (speculation) · `config` (wake word) · `playback_done` |
+| server → client | `ready` · `state` · `transcript` · `assistant_delta` · `audio` (seq-ordered clips) · `tool` (start/end) · `turn_end` (latency metrics) · `interrupted` · `notification` · `error` · `partial` (live caption) · `recall` · `wake` · `ignored` |
 
 ## Roadmap
 
 - [x] Wake word ("Hey Nova") with follow-up window (Phase 2)
-- [ ] Streaming STT partials, to start the LLM speculatively before you finish
+- [x] Streaming STT partials + speculative LLM start during the endpoint wait (Phase 4)
 - [x] Long-term memory + chat with your documents, hybrid RAG (Phase 2)
 - [x] MCP client: plug in Gmail, Calendar, GitHub, Spotify… as MCP servers, with a confirmation guardrail (Phase 3)
 - [ ] Vision: "what's on my screen?" via screenshots

@@ -52,6 +52,11 @@ class Settings(BaseSettings):
     # After a reply, keep listening this long without needing the wake word
     followup_seconds: float = 8.0
 
+    # --- Streaming / speculation ---
+    stt_partials: bool = True  # live captions while the user is still speaking
+    partial_interval_ms: int = 600  # min new audio between partial transcripts
+    speculative: bool = True  # on a pause, transcribe + start Claude before the endpoint fires
+
     # --- Integrations (MCP) ---
     # Claude Desktop-style {"mcpServers": {...}} file; missing file = no integrations
     mcp_config: str = "mcp_servers.json"

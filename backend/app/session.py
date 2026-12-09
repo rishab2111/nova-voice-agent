@@ -9,6 +9,13 @@ Latency strategy
     on the client).
   * Barge-in: when the user starts talking over the assistant, the in-flight
     turn (LLM stream, tools, TTS) is cancelled at once.
+  * Speculation: when the client reports a short pause (~200 ms of quiet), the
+    audio so far is transcribed and Claude starts answering *before* the
+    end-of-speech wait expires. If the user carries on talking, the guess is
+    thrown away; if the endpoint fires with no new speech, the turn is
+    committed and its already-streamed tokens are spoken. Local tools never run
+    until commit. STT and LLM first-token time overlap the endpoint wait.
+  * Live captions: partial transcripts are sent while the user is speaking.
 """
 
 import asyncio
@@ -18,6 +25,8 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +39,8 @@ from app.integrations import Approvals
 from app.metrics import (
     FIRST_AUDIO_SECONDS,
     LLM_TTFT_SECONDS,
+    PARTIALS,
+    SPECULATION,
     STT_SECONDS,
     TTS_FIRST_SECONDS,
     TURNS,
@@ -44,6 +55,38 @@ log = logging.getLogger(__name__)
 
 MAX_UTTERANCE_BYTES = SAMPLE_RATE * 2 * 30  # 30 s of 16-bit audio
 TTS_CONCURRENCY = 3
+BYTES_PER_MS = SAMPLE_RATE * 2 // 1000
+
+
+@dataclass
+class Speculation:
+    """A turn started at a pause, before the user has provably finished speaking."""
+
+    epoch: int  # speech epoch it belongs to; any new speech invalidates it
+    base_len: int  # len(history) when it started
+    stt: asyncio.Task  # transcript of the audio up to the pause
+    decided: asyncio.Event = field(default_factory=asyncio.Event)  # LLM launched, or decided not to
+    gate: asyncio.Event = field(default_factory=asyncio.Event)  # set on commit: tools may run
+    text: str | None = None  # the command the LLM is answering (None: no LLM speculation)
+    memory_context: str | None = None
+    recall_items: list[dict[str, Any]] = field(default_factory=list)
+    history: list[dict[str, Any]] | None = None
+    queue: asyncio.Queue | None = None
+    runner: asyncio.Task | None = None
+
+    async def cancel(self) -> None:
+        for task in (self.runner, self.stt):
+            if task and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+
+async def _drain(queue: asyncio.Queue) -> AsyncIterator[Any]:
+    while (ev := await queue.get()) is not None:
+        if isinstance(ev, BaseException):
+            raise ev
+        yield ev
 
 
 class VoiceSession:
@@ -77,6 +120,9 @@ class VoiceSession:
         self.wake = WakeGate(settings.assistant_name, settings.wake_aliases)
         self.wake_mode = False
         self.awake_until = 0.0
+        self.epoch = 0  # bumps whenever new speech starts or resumes
+        self.spec: Speculation | None = None
+        self.partial_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------ I/O
     async def send(self, msg: dict[str, Any]) -> None:
@@ -108,6 +154,8 @@ class VoiceSession:
         except WebSocketDisconnect:
             pass
         finally:
+            await self._drop_spec("cancelled")
+            self._stop_partials()
             await self._cancel_turn()
             for t in list(self.ctx.background):
                 t.cancel()
@@ -115,19 +163,35 @@ class VoiceSession:
     async def _on_control(self, msg: dict[str, Any]) -> None:
         kind = msg.get("type")
         if kind == "speech_start":
+            self.epoch += 1
+            await self._drop_spec("cancelled")
             self.audio.clear()
+            self._start_partials()
             if self.turn_task and not self.turn_task.done():
                 await self._cancel_turn()  # barge-in
                 self._open_followup()  # the user is mid-conversation: no wake word needed
                 await self.send({"type": "interrupted"})
             await self.send({"type": "state", "state": "listening"})
+        elif kind == "pause":
+            self._maybe_speculate()
+        elif kind == "resume":
+            self.epoch += 1  # the user kept talking: the guess is stale
+            await self._drop_spec("cancelled")
         elif kind == "speech_end":
+            self._stop_partials()
             audio, self.audio = bytes(self.audio), bytearray()
-            self._start_turn(audio=audio)
+            spec, self.spec = self.spec, None
+            if spec is not None and spec.epoch != self.epoch:
+                await spec.cancel()
+                SPECULATION.labels("cancelled").inc()
+                spec = None
+            self._start_turn(audio=audio, spec=spec)
         elif kind == "text" and str(msg.get("text", "")).strip():
+            await self._drop_spec("cancelled")
             await self._cancel_turn()
             self._start_turn(text=str(msg["text"]).strip()[:4000])
         elif kind == "interrupt":
+            await self._drop_spec("cancelled")
             await self._cancel_turn()
             await self.send({"type": "interrupted"})
             await self.send({"type": "state", "state": "idle"})
@@ -144,9 +208,82 @@ class VoiceSession:
             await self.send({"type": "state", "state": "idle"})
 
     # ------------------------------------------------------------------ turns
-    def _start_turn(self, *, audio: bytes | None = None, text: str | None = None) -> None:
+    def _start_turn(
+        self, *, audio: bytes | None = None, text: str | None = None, spec: Speculation | None = None
+    ) -> None:
         self.turn_id = uuid.uuid4().hex[:8]
-        self.turn_task = asyncio.create_task(self._turn(self.turn_id, audio, text))
+        self.turn_task = asyncio.create_task(self._turn(self.turn_id, audio, text, spec))
+
+    # ------------------------------------------------------------------ live captions
+    def _start_partials(self) -> None:
+        self._stop_partials()
+        if self.s.stt_partials:
+            self.partial_task = asyncio.create_task(self._partial_loop())
+
+    def _stop_partials(self) -> None:
+        if self.partial_task and not self.partial_task.done():
+            self.partial_task.cancel()
+        self.partial_task = None
+
+    async def _partial_loop(self) -> None:
+        step = self.s.partial_interval_ms * BYTES_PER_MS
+        sent = 0
+        while True:
+            await asyncio.sleep(0.12)
+            n = len(self.audio)
+            if n - sent < step or n < 600 * BYTES_PER_MS or self.spec is not None:
+                continue  # not enough new audio, or paused (the speculative pass owns the CPU)
+            sent = n
+            text = await self.stt.transcribe(bytes(self.audio[:n]))
+            if text and self.spec is None:
+                PARTIALS.inc()
+                await self.send({"type": "partial", "text": text})
+
+    # ------------------------------------------------------------------ speculation
+    def _maybe_speculate(self) -> None:
+        busy = self.turn_task is not None and not self.turn_task.done()
+        if not self.s.speculative or self.spec is not None or busy or len(self.audio) < 300 * BYTES_PER_MS:
+            return
+        audio = bytes(self.audio)
+        spec = Speculation(
+            epoch=self.epoch,
+            base_len=len(self.history),
+            stt=asyncio.create_task(self.stt.transcribe(audio)),
+        )
+        spec.runner = asyncio.create_task(self._speculate(spec))
+        self.spec = spec
+
+    async def _drop_spec(self, outcome: str) -> None:
+        spec, self.spec = self.spec, None
+        if spec is not None:
+            await spec.cancel()
+            SPECULATION.labels(outcome).inc()
+
+    async def _speculate(self, spec: Speculation) -> None:
+        """Transcribe the audio so far and start the agent on a copy of the history."""
+        try:
+            text = await spec.stt
+            if text and self.wake_mode and not self._awake():
+                text = self.wake.strip(text) or ""  # not for us / bare wake word: decided at commit
+            if not text:
+                return
+            spec.memory_context, spec.recall_items = await self._lookup(text)
+            spec.text = text
+            spec.history = list(self.history)  # append-only: the copy diverges only by new turns
+            spec.queue = asyncio.Queue()
+        finally:
+            spec.decided.set()
+        run = self.agent.run_turn(
+            spec.history, text, self.ctx, memory_context=spec.memory_context, tool_gate=spec.gate
+        )
+        try:
+            async with contextlib.aclosing(run) as events:
+                async for ev in events:
+                    spec.queue.put_nowait(ev)
+        except Exception as e:
+            spec.queue.put_nowait(e)
+        finally:
+            spec.queue.put_nowait(None)
 
     async def _cancel_turn(self) -> None:
         task, self.turn_task = self.turn_task, None
@@ -156,12 +293,15 @@ class VoiceSession:
                 await task
             TURNS.labels("interrupted").inc()
 
-    async def _turn(self, turn_id: str, audio: bytes | None, text: str | None) -> None:
+    async def _turn(
+        self, turn_id: str, audio: bytes | None, text: str | None, spec: Speculation | None = None
+    ) -> None:
         timer = TurnTimer()
         try:
             if audio is not None:
                 await self.send({"type": "state", "state": "thinking"})
-                text = await self.stt.transcribe(audio)
+                # Speculating: everything after the pause was silence, so the pause transcript is final.
+                text = await (spec.stt if spec is not None else self.stt.transcribe(audio))
                 STT_SECONDS.observe(timer.mark("stt") / 1000)
                 if not text:
                     await self.send({"type": "state", "state": "idle"})
@@ -170,17 +310,19 @@ class VoiceSession:
             if audio is not None and self.wake_mode and not self._awake():
                 command = self.wake.strip(text)
                 if command is None:  # no wake phrase: not for us
+                    await self._discard(spec)
                     await self.send({"type": "ignored", "text": text})
                     await self.send({"type": "state", "state": "idle"})
                     return
                 if not command:  # just "Hey Nova": acknowledge instantly, no LLM call
+                    await self._discard(spec)
                     await self.send({"type": "transcript", "turn_id": turn_id, "text": text})
                     await self._say(turn_id, "Yes?", timer)
                     return
                 text = command
             await self.send({"type": "transcript", "turn_id": turn_id, "text": text})
             await self.send({"type": "state", "state": "thinking"})
-            await self._respond(turn_id, text, timer)
+            await self._respond(turn_id, text, timer, spec)
             self._open_followup()
             await self.send({"type": "wake", "enabled": self.wake_mode, "awake_ms": self._awake_ms()})
             TURNS.labels("ok").inc()
@@ -188,12 +330,29 @@ class VoiceSession:
             raise
         except Exception as e:
             log.exception("turn %s failed", turn_id)
+            await self._discard(spec)
             TURNS.labels("error").inc()
             self._open_followup()  # the user is engaged; don't make them repeat the wake word
             await self.send({"type": "error", "message": _friendly_error(e)})
             await self.send({"type": "state", "state": "idle"})
 
-    async def _respond(self, turn_id: str, text: str, timer: TurnTimer) -> None:
+    async def _discard(self, spec: Speculation | None) -> None:
+        if spec is not None and spec.runner is not None and not spec.gate.is_set():
+            await spec.cancel()
+
+    async def _respond(
+        self, turn_id: str, text: str, timer: TurnTimer, spec: Speculation | None = None
+    ) -> None:
+        use: Speculation | None = None
+        if spec is not None:
+            await spec.decided.wait()
+            if spec.queue is not None and spec.text == text and len(self.history) == spec.base_len:
+                use = spec
+                SPECULATION.labels("hit").inc()
+            else:
+                await spec.cancel()
+                SPECULATION.labels("miss").inc()
+
         chunker = SentenceChunker()
         clips: asyncio.Queue[asyncio.Task | None] = asyncio.Queue()
         speaker = asyncio.create_task(self._speaker(turn_id, clips, timer))
@@ -203,10 +362,20 @@ class VoiceSession:
 
         if self.ctx.approvals.on_user_turn(text):
             log.info("user confirmed pending action(s)")
-        memory_context = await self._recall(text, timer)
+        if use is not None:
+            assert use.queue is not None and use.history is not None
+            timer.mark("recall")
+            timer.marks["speculative"] = 1.0
+            if use.recall_items:
+                await self.send({"type": "recall", "items": use.recall_items})
+            self.history = use.history  # adopt the speculative branch
+            use.gate.set()  # committed: tools may now run
+            source: AsyncIterator[Any] = _drain(use.queue)
+        else:
+            memory_context = await self._recall(text, timer)
+            source = self.agent.run_turn(self.history, text, self.ctx, memory_context=memory_context)
         try:
-            run = self.agent.run_turn(self.history, text, self.ctx, memory_context=memory_context)
-            async with contextlib.aclosing(run) as events:
+            async with contextlib.aclosing(source) as events:
                 async for ev in events:
                     if isinstance(ev, TextDelta):
                         if "llm_first_token" not in timer.marks:
@@ -249,6 +418,8 @@ class VoiceSession:
             clips.put_nowait(None)
             await speaker
         finally:
+            if use is not None:
+                await use.cancel()  # no-op when finished; closes the agent turn on barge-in
             if not speaker.done():
                 speaker.cancel()
             while not clips.empty():
@@ -312,25 +483,30 @@ class VoiceSession:
     # ------------------------------------------------------------------ memory
     async def _recall(self, text: str, timer: TurnTimer) -> str | None:
         """Attach the most relevant memories / document excerpts to the user turn (~5-15 ms)."""
-        if self.memory is None or not len(self.memory):
-            timer.mark("recall")
-            return None
-        hits = await self.memory.search(text, k=self.s.recall_max_items)
+        context, items = await self._lookup(text)
         timer.mark("recall")
+        if items:
+            await self.send({"type": "recall", "items": items})
+        return context
+
+    async def _lookup(self, text: str) -> tuple[str | None, list[dict[str, Any]]]:
+        if self.memory is None or not len(self.memory):
+            return None, []
+        hits = await self.memory.search(text, k=self.s.recall_max_items)
         floor = self.s.recall_min_similarity
         # Keyword agreement (BM25) lets a slightly weaker semantic match through.
         hits = [h for h in hits if h.similarity >= floor or (h.lexical and h.similarity >= floor - 0.1)]
         if not hits:
-            return None
-        await self.send(
-            {"type": "recall", "items": [{"id": h.id, "kind": h.kind, "source": h.source,
-                                          "similarity": round(h.similarity, 2)} for h in hits]}
-        )  # fmt: skip
+            return None, []
+        items = [
+            {"id": h.id, "kind": h.kind, "source": h.source, "similarity": round(h.similarity, 2)}
+            for h in hits
+        ]
         lines = []
         for h in hits:
             label = f"memory #{h.id}" if h.kind == "memory" else f"document {h.source!r}"
             lines.append(f"- [{label}] {h.text[:700]}")
-        return "\n".join(lines)
+        return "\n".join(lines), items
 
     # ------------------------------------------------------------------ tool callbacks
     async def _on_tool_notify(self, event: dict[str, Any]) -> None:

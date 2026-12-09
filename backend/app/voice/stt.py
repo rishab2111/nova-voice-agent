@@ -23,8 +23,9 @@ class WhisperSTT:
         self.settings = settings
         self._model = None
         self.device = "unloaded"
-        # One worker: CTranslate2 already parallelises internally.
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
+        # Two workers: a live-caption (partial) pass must never queue in front of the
+        # speculative / final pass that the user is actually waiting for.
+        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stt")
 
     def load(self) -> None:
         from faster_whisper import WhisperModel
@@ -38,14 +39,14 @@ class WhisperSTT:
             compute_type = "int8"
         log.info("Loading Whisper model=%s device=%s compute=%s", s.stt_model, device, compute_type)
         try:
-            self._model = WhisperModel(s.stt_model, device=device, compute_type=compute_type)
+            self._model = WhisperModel(s.stt_model, device=device, compute_type=compute_type, num_workers=2)
             self._warm_up()  # CUDA libs (cuBLAS/cuDNN) are only loaded on first inference
         except Exception as e:
             if device == "cpu":
                 raise
             log.warning("GPU unavailable (%s); falling back to CPU int8", e)
             device = "cpu"
-            self._model = WhisperModel(s.stt_model, device="cpu", compute_type="int8")
+            self._model = WhisperModel(s.stt_model, device="cpu", compute_type="int8", num_workers=2)
             self._warm_up()
         self.device = device
         log.info("Whisper ready on %s", device)

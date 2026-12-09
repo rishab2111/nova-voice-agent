@@ -55,6 +55,7 @@ export interface Snapshot {
   endSilenceMs: number;
   wake: { enabled: boolean; awakeUntil: number };
   memoryVersion: number; // bumps when memories/documents may have changed
+  partial?: string; // live caption of what the user is saying right now
 }
 
 const PREROLL_FRAMES = 15; // 300 ms of audio before VAD fired, so first syllables aren't clipped
@@ -179,8 +180,9 @@ export class VoiceClient {
       this.sendJson({ type: "speech_start" });
       for (const f of this.preroll) this.ws?.send(f);
       this.preroll = [];
-      this.set({ state: "listening" });
+      this.set({ state: "listening", partial: undefined });
     }
+    if (ev === "pause" || ev === "resume") this.sendJson({ type: ev });
     if (this.vad.speaking) {
       if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(pcm);
     } else {
@@ -306,10 +308,14 @@ export class VoiceClient {
         // Local playback owns "speaking"; don't let the server flip it back mid-clip.
         if (!(m.state === "idle" && this.isPlaying())) this.set({ state: m.state });
         break;
+      case "partial":
+        if (this.snap.state === "listening") this.set({ partial: m.text });
+        break;
       case "transcript":
         this.activeTurn = m.turn_id;
         this.set({
           error: undefined,
+          partial: undefined,
           messages: [
             ...this.snap.messages,
             { id: `u-${m.turn_id}`, role: "user", text: m.text },
@@ -331,6 +337,7 @@ export class VoiceClient {
       case "ignored":
         this.set({
           state: "idle",
+          partial: undefined,
           messages: [
             ...this.snap.messages,
             { id: `i-${Date.now()}`, role: "system" as const, text: m.text, muted: true },

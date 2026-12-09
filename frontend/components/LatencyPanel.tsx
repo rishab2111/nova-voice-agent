@@ -31,7 +31,17 @@ export function LatencyPanel({ metrics, endSilenceMs }: { metrics: TurnMetrics[]
     <section className="panel">
       <header className="panel-title">
         <span>Latency</span>
-        <span className="text-[11px] text-slate-500">endpoint wait {endSilenceMs} ms</span>
+        <span className="flex items-center gap-2 text-[11px] text-slate-500">
+          {s.speculative ? (
+            <span
+              className="rounded bg-amber-400/15 px-1.5 text-amber-300"
+              title="Speech-to-text and Claude started during the endpoint wait"
+            >
+              ⚡ speculative
+            </span>
+          ) : null}
+          endpoint wait {endSilenceMs} ms
+        </span>
       </header>
       <div className="flex items-end gap-6">
         <div>
