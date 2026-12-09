@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  background:
+    radial-gradient(1200px 600px at 50% -10%, rgb(56 189 248 / 0.08), transparent 60%),
+    radial-gradient(900px 500px at 90% 110%, rgb(168 85 247 / 0.08), transparent 60%),
+    #05070d;
+  color: #e2e8f0;
+  font-family: ui-sans-serif, system-ui, "Segoe UI", Inter, sans-serif;
+}
+
+@layer components {
+  .panel {
+    @apply rounded-2xl border border-slate-800/80 bg-slate-950/60 p-4 backdrop-blur;
+  }
+  .panel-title {
+    @apply mb-3 flex items-center justify-between text-xs font-medium tracking-[0.2em] text-slate-400 uppercase;
+  }
+  .btn {
+    @apply flex items-center justify-center transition hover:brightness-125 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+}

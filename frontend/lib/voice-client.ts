@@ -1,0 +1,358 @@
+/**
+ * Real-time voice client.
+ *
+ * mic (16 kHz AudioWorklet) -> VAD -> PCM frames over WebSocket while speaking
+ * server -> sentence MP3 clips -> decoded and scheduled back-to-back (gapless)
+ * user talks over the assistant -> playback stops instantly + server cancels (barge-in)
+ */
+import { DEFAULT_VAD, Vad } from "./vad";
+
+export type AssistantState = "idle" | "listening" | "thinking" | "speaking";
+export type Connection = "connecting" | "open" | "closed";
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  interrupted?: boolean;
+}
+
+export interface ToolEvent {
+  id: string;
+  name: string;
+  input?: unknown;
+  result?: string;
+  isError?: boolean;
+  done: boolean;
+  startedAt: number;
+  ms?: number;
+}
+
+export interface TurnMetrics {
+  turnId: string;
+  server: Record<string, number>;
+  perceivedMs?: number; // end of speech -> first sound out of the speaker (client-measured)
+}
+
+export interface Snapshot {
+  connection: Connection;
+  state: AssistantState;
+  micOn: boolean;
+  messages: ChatMessage[];
+  tools: ToolEvent[];
+  metrics: TurnMetrics[];
+  error?: string;
+  info?: { assistant: string; model: string; stt_model: string; voice: string };
+  endSilenceMs: number;
+}
+
+const PREROLL_FRAMES = 15; // 300 ms of audio before VAD fired, so first syllables aren't clipped
+
+export class VoiceClient {
+  private ws?: WebSocket;
+  private listeners = new Set<() => void>();
+  private snap: Snapshot = {
+    connection: "closed",
+    state: "idle",
+    micOn: false,
+    messages: [],
+    tools: [],
+    metrics: [],
+    endSilenceMs: DEFAULT_VAD.endSilenceMs,
+  };
+
+  // capture
+  private micCtx?: AudioContext;
+  private micStream?: MediaStream;
+  private node?: AudioWorkletNode;
+  private vad = new Vad();
+  private preroll: ArrayBuffer[] = [];
+  micLevel = 0;
+
+  // playback
+  private outCtx?: AudioContext;
+  private analyser?: AnalyserNode;
+  private sources: AudioBufferSourceNode[] = [];
+  private playHead = 0;
+  private activeTurn?: string;
+  private decodeChain: Promise<void> = Promise.resolve();
+  private speechEndAt?: number;
+  private firstAudioTurn?: string;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private closedByUser = false;
+
+  constructor(private url: string) {}
+
+  // ---------------------------------------------------------------- store API
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  };
+  getSnapshot = () => this.snap;
+  private set(patch: Partial<Snapshot>) {
+    this.snap = { ...this.snap, ...patch };
+    this.listeners.forEach((l) => l());
+  }
+
+  // ---------------------------------------------------------------- connection
+  connect() {
+    this.closedByUser = false;
+    this.set({ connection: "connecting" });
+    const ws = new WebSocket(this.url);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => this.set({ connection: "open", error: undefined });
+    ws.onclose = () => {
+      this.set({ connection: "closed", state: "idle" });
+      if (!this.closedByUser) this.reconnectTimer = setTimeout(() => this.connect(), 1500);
+    };
+    ws.onmessage = (e) => this.onMessage(JSON.parse(e.data as string));
+    this.ws = ws;
+  }
+
+  disconnect() {
+    this.closedByUser = true;
+    clearTimeout(this.reconnectTimer);
+    this.ws?.close();
+    this.stopMic();
+  }
+
+  private sendJson(msg: object) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+  }
+
+  // ---------------------------------------------------------------- microphone
+  async startMic() {
+    this.ensureOutput();
+    this.micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+    // The browser resamples the mic to 16 kHz for us: exactly what Whisper wants.
+    this.micCtx = new AudioContext({ sampleRate: 16000 });
+    await this.micCtx.audioWorklet.addModule("/mic-processor.js");
+    const src = this.micCtx.createMediaStreamSource(this.micStream);
+    this.node = new AudioWorkletNode(this.micCtx, "mic-processor");
+    this.node.port.onmessage = (e: MessageEvent<{ rms: number; pcm: ArrayBuffer }>) =>
+      this.onFrame(e.data.rms, e.data.pcm);
+    src.connect(this.node);
+    this.set({ micOn: true });
+  }
+
+  stopMic() {
+    this.node?.disconnect();
+    this.micStream?.getTracks().forEach((t) => t.stop());
+    void this.micCtx?.close();
+    this.micCtx = undefined;
+    if (this.vad.speaking) this.sendJson({ type: "speech_end" });
+    this.vad = new Vad({ ...DEFAULT_VAD, endSilenceMs: this.snap.endSilenceMs });
+    this.micLevel = 0;
+    this.set({ micOn: false });
+  }
+
+  setEndSilence(ms: number) {
+    this.vad.setEndSilence(ms);
+    this.set({ endSilenceMs: ms });
+  }
+
+  private onFrame(rms: number, pcm: ArrayBuffer) {
+    this.micLevel = this.micLevel * 0.7 + rms * 0.3;
+    const assistantAudible = this.isPlaying();
+    const ev = this.vad.push(rms, assistantAudible);
+
+    if (ev === "start") {
+      if (assistantAudible || this.snap.state === "thinking") this.stopPlayback(); // barge-in
+      this.sendJson({ type: "speech_start" });
+      for (const f of this.preroll) this.ws?.send(f);
+      this.preroll = [];
+      this.set({ state: "listening" });
+    }
+    if (this.vad.speaking) {
+      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(pcm);
+    } else {
+      this.preroll.push(pcm);
+      if (this.preroll.length > PREROLL_FRAMES) this.preroll.shift();
+    }
+    if (ev === "end") {
+      this.speechEndAt = performance.now();
+      this.sendJson({ type: "speech_end" });
+      this.set({ state: "thinking" });
+    }
+  }
+
+  // ---------------------------------------------------------------- text / control
+  sendText(text: string) {
+    this.ensureOutput();
+    this.stopPlayback();
+    this.speechEndAt = performance.now();
+    this.sendJson({ type: "text", text });
+  }
+
+  interrupt() {
+    this.stopPlayback();
+    this.sendJson({ type: "interrupt" });
+  }
+
+  reset() {
+    this.stopPlayback();
+    this.sendJson({ type: "reset" });
+    this.set({ messages: [], tools: [], metrics: [] });
+  }
+
+  // ---------------------------------------------------------------- playback
+  private ensureOutput() {
+    if (!this.outCtx) {
+      this.outCtx = new AudioContext({ latencyHint: "interactive" });
+      this.analyser = this.outCtx.createAnalyser();
+      this.analyser.fftSize = 256;
+      this.analyser.connect(this.outCtx.destination);
+    }
+    void this.outCtx.resume();
+  }
+
+  private isPlaying() {
+    return !!this.outCtx && this.playHead > this.outCtx.currentTime + 0.02;
+  }
+
+  get outputLevel(): number {
+    if (!this.analyser || !this.isPlaying()) return 0;
+    const data = new Uint8Array(this.analyser.fftSize);
+    this.analyser.getByteTimeDomainData(data);
+    let sum = 0;
+    for (const v of data) sum += ((v - 128) / 128) ** 2;
+    return Math.sqrt(sum / data.length);
+  }
+
+  private stopPlayback() {
+    this.sources.forEach((s) => {
+      try {
+        s.stop();
+      } catch {}
+    });
+    this.sources = [];
+    this.activeTurn = undefined;
+    if (this.outCtx) this.playHead = this.outCtx.currentTime;
+    this.markInterrupted();
+  }
+
+  private enqueueClip(turnId: string, b64: string) {
+    this.ensureOutput();
+    const ctx = this.outCtx!;
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    // Decode in parallel, schedule strictly in arrival order.
+    const decoded = ctx.decodeAudioData(bytes.buffer);
+    this.decodeChain = this.decodeChain.then(async () => {
+      let buf: AudioBuffer;
+      try {
+        buf = await decoded;
+      } catch {
+        return;
+      }
+      const isTimer = turnId.startsWith("timer-");
+      if (!isTimer && turnId !== this.activeTurn) return; // stale clip from an interrupted turn
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.analyser!);
+      const startAt = Math.max(ctx.currentTime + 0.005, this.playHead);
+      src.start(startAt);
+      this.playHead = startAt + buf.duration;
+      this.sources.push(src);
+      src.onended = () => {
+        this.sources = this.sources.filter((s) => s !== src);
+        if (this.sources.length === 0 && this.snap.state === "speaking") this.set({ state: "idle" });
+      };
+      if (!isTimer && this.firstAudioTurn !== turnId && this.speechEndAt !== undefined) {
+        this.firstAudioTurn = turnId;
+        const perceived = performance.now() - this.speechEndAt + (startAt - ctx.currentTime) * 1000;
+        this.updateMetrics(turnId, { perceivedMs: Math.round(perceived) });
+      }
+      if (this.snap.state !== "listening") this.set({ state: "speaking" });
+    });
+  }
+
+  // ---------------------------------------------------------------- server messages
+  private onMessage(m: any) {
+    switch (m.type) {
+      case "ready":
+        this.set({ info: m });
+        break;
+      case "state":
+        // Local playback owns "speaking"; don't let the server flip it back mid-clip.
+        if (!(m.state === "idle" && this.isPlaying())) this.set({ state: m.state });
+        break;
+      case "transcript":
+        this.activeTurn = m.turn_id;
+        this.set({
+          error: undefined,
+          messages: [
+            ...this.snap.messages,
+            { id: `u-${m.turn_id}`, role: "user", text: m.text },
+            { id: `a-${m.turn_id}`, role: "assistant", text: "" },
+          ],
+        });
+        break;
+      case "assistant_delta":
+        this.set({
+          messages: this.snap.messages.map((msg) =>
+            msg.id === `a-${m.turn_id}` ? { ...msg, text: msg.text + m.text } : msg,
+          ),
+        });
+        break;
+      case "audio":
+        this.enqueueClip(m.turn_id, m.data);
+        break;
+      case "tool":
+        if (m.phase === "start") {
+          this.set({
+            tools: [
+              { id: m.id, name: m.name, input: m.input, done: false, startedAt: performance.now() },
+              ...this.snap.tools,
+            ].slice(0, 30),
+          });
+        } else {
+          this.set({
+            tools: this.snap.tools.map((t) =>
+              t.id === m.id
+                ? { ...t, done: true, result: m.result, isError: m.is_error, ms: performance.now() - t.startedAt }
+                : t,
+            ),
+          });
+        }
+        break;
+      case "turn_end":
+        this.updateMetrics(m.turn_id, { server: m.metrics });
+        if (!this.isPlaying() && this.snap.state !== "listening") this.set({ state: "idle" });
+        break;
+      case "notification":
+        this.set({
+          messages: [...this.snap.messages, { id: `n-${Date.now()}`, role: "system", text: m.text }],
+        });
+        break;
+      case "interrupted":
+        this.markInterrupted();
+        break;
+      case "error":
+        this.set({
+          error: m.message,
+          state: "idle",
+          messages: this.snap.messages.filter((msg) => !(msg.role === "assistant" && !msg.text)),
+        });
+        break;
+    }
+  }
+
+  private markInterrupted() {
+    const last = this.snap.messages[this.snap.messages.length - 1];
+    if (last?.role === "assistant" && this.snap.state === "speaking" && !last.interrupted) {
+      this.set({
+        messages: this.snap.messages.map((msg) => (msg === last ? { ...msg, interrupted: true } : msg)),
+      });
+    }
+  }
+
+  private updateMetrics(turnId: string, patch: Partial<TurnMetrics>) {
+    const existing = this.snap.metrics.find((x) => x.turnId === turnId);
+    const metrics = existing
+      ? this.snap.metrics.map((x) => (x.turnId === turnId ? { ...x, ...patch } : x))
+      : [...this.snap.metrics, { turnId, server: {}, ...patch }].slice(-50);
+    this.set({ metrics });
+  }
+}

@@ -1,0 +1,23 @@
+# Cloud/demo deployment. Note: PC-control tools (open apps, media keys) act on the
+# machine the backend runs on, so for a personal assistant run the backend natively.
+services:
+  backend:
+    build: ./backend
+    env_file: .env
+    ports: ["8000:8000"]
+    volumes: ["nova-data:/app/data"]
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_WS_URL: ws://localhost:8000/ws
+    ports: ["3000:3000"]
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  nova-data:

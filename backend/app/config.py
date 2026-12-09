@@ -1,0 +1,49 @@
+"""Typed runtime configuration, loaded from environment variables / .env."""
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=(".env", "../.env"), env_prefix="NOVA_", extra="ignore")
+
+    # --- Assistant identity ---
+    assistant_name: str = "Nova"
+    user_name: str = "there"
+
+    # --- LLM ---
+    llm_model: str = "claude-opus-5-5"
+    # Effort controls thinking depth; "low" keeps voice replies snappy.
+    llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "low"
+    llm_max_tokens: int = 4096
+    # Fast mode: up to ~2.5x faster output on Claude Opus 5.5, at premium pricing.
+    llm_fast_mode: bool = False
+    # Server-side web search tool (Anthropic-hosted).
+    llm_web_search: bool = True
+
+    # --- Speech-to-text (faster-whisper) ---
+    stt_model: str = "base.en"  # tiny.en | base.en | small.en | distil-large-v3 | large-v3-turbo
+    stt_device: Literal["auto", "cpu", "cuda"] = "auto"
+    stt_compute_type: str = "int8"  # int8 on CPU, float16 / int8_float16 on GPU
+    stt_language: str = "en"
+
+    # --- Text-to-speech ---
+    tts_provider: Literal["kokoro", "edge"] = "kokoro"
+    kokoro_model_path: str = "models/kokoro-v1.0.int8.onnx"
+    kokoro_voices_path: str = "models/voices-v1.0.bin"
+    kokoro_voice: str = "af_heart"
+    kokoro_speed: float = 1.05
+    tts_voice: str = "en-US-AvaMultilingualNeural"  # edge-tts voice
+    tts_rate: str = "+8%"
+
+    # --- Server ---
+    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    data_dir: str = "data"
+    log_level: str = "INFO"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

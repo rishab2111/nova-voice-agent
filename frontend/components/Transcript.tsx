@@ -1,0 +1,48 @@
+"use client";
+
+import { useEffect, useRef } from "react";
+import type { ChatMessage } from "@/lib/voice-client";
+
+export function Transcript({ messages, name }: { messages: ChatMessage[]; name: string }) {
+  const end = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    end.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages]);
+
+  return (
+    <section className="panel flex min-h-0 flex-1 flex-col">
+      <header className="panel-title">
+        <span>Conversation</span>
+      </header>
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+        {messages.length === 0 && (
+          <p className="text-sm text-slate-500">Turn on the mic and just start talking. Interrupt any time.</p>
+        )}
+        {messages.map((m) =>
+          m.role === "system" ? (
+            <div key={m.id} className="text-center text-xs text-amber-300">
+              {m.text}
+            </div>
+          ) : (
+            <div key={m.id} className={m.role === "user" ? "flex justify-end" : "flex justify-start"}>
+              <div
+                className={
+                  m.role === "user"
+                    ? "max-w-[85%] rounded-2xl rounded-br-sm bg-cyan-500/15 px-3 py-2 text-sm text-cyan-50"
+                    : "max-w-[85%] rounded-2xl rounded-bl-sm bg-slate-800/70 px-3 py-2 text-sm text-slate-100"
+                }
+              >
+                {m.role === "assistant" && (
+                  <div className="mb-0.5 text-[10px] uppercase tracking-widest text-violet-300">{name}</div>
+                )}
+                {m.text || <span className="animate-pulse text-slate-500">…</span>}
+                {m.interrupted && <span className="ml-1 text-[10px] text-rose-300">(interrupted)</span>}
+              </div>
+            </div>
+          ),
+        )}
+        <div ref={end} />
+      </div>
+    </section>
+  );
+}
