@@ -41,6 +41,17 @@ export function ToolLog({ tools }: { tools: ToolEvent[] }) {
                 <div className="mt-1 truncate font-mono text-slate-500">{JSON.stringify(t.input)}</div>
               )}
               {t.result && !awaiting && <div className="mt-1 line-clamp-2 text-slate-400">{t.result}</div>}
+              {t.preview && (
+                <figure className="mt-2">
+                  {/* eslint-disable-next-line @next/next/no-img-element -- data: URL from the backend */}
+                  <img
+                    src={t.preview}
+                    alt="What NOVA saw"
+                    className="w-full rounded border border-slate-700/80 opacity-90"
+                  />
+                  <figcaption className="mt-1 text-[10px] text-slate-500">👁 what NOVA saw (not saved)</figcaption>
+                </figure>
+              )}
             </li>
           );
         })}

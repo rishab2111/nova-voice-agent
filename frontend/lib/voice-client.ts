@@ -32,6 +32,7 @@ export interface ToolEvent {
   input?: unknown;
   result?: string;
   isError?: boolean;
+  preview?: string; // data: URL thumbnail, e.g. the screenshot NOVA looked at
   done: boolean;
   startedAt: number;
   ms?: number;
@@ -366,7 +367,14 @@ export class VoiceClient {
           this.set({
             tools: this.snap.tools.map((t) =>
               t.id === m.id
-                ? { ...t, done: true, result: m.result, isError: m.is_error, ms: performance.now() - t.startedAt }
+                ? {
+                    ...t,
+                    done: true,
+                    result: m.result,
+                    isError: m.is_error,
+                    preview: m.preview ?? undefined,
+                    ms: performance.now() - t.startedAt,
+                  }
                 : t,
             ),
           });

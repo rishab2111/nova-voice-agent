@@ -409,6 +409,7 @@ class VoiceSession:
                                 "name": ev.name,
                                 "result": ev.result[:500],
                                 "is_error": ev.is_error,
+                                "preview": ev.preview,
                             }
                         )
                     elif isinstance(ev, TurnDone):

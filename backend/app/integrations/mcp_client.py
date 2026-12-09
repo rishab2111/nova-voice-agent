@@ -35,6 +35,7 @@ from typing import Any, Literal
 
 import jsonschema
 
+from app.agent.tools.registry import ToolOutput
 from app.metrics import TOOL_CALLS
 
 log = logging.getLogger(__name__)
@@ -157,6 +158,33 @@ def _needs_confirmation(cfg: ServerConfig, tool: Any) -> bool:
         if getattr(ann, "read_only_hint", None) or getattr(ann, "readOnlyHint", None):
             return False
     return _is_risky_name(tool.name)
+
+
+MAX_IMAGE_B64 = 5_000_000  # API limit per image is 5 MB
+_IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+
+
+def _result(result: Any) -> "str | ToolOutput":
+    """Convert an MCP CallToolResult: text stays text; images are passed to Claude as images."""
+    images = []
+    for block in getattr(result, "content", None) or []:
+        mime = getattr(block, "mime_type", None) or getattr(block, "mimeType", None)
+        data = getattr(block, "data", None)
+        if (
+            getattr(block, "type", "") == "image"
+            and mime in _IMAGE_TYPES
+            and data
+            and len(data) <= MAX_IMAGE_B64
+        ):
+            images.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
+    text = _result_text(result)
+    if not images:
+        return text
+    summary = f"{text[:200]} (+{len(images)} image{'s' if len(images) > 1 else ''})"
+    preview = f"data:{images[0]['source']['media_type']};base64,{images[0]['source']['data']}"
+    return ToolOutput(
+        [{"type": "text", "text": text}, *images], summary, preview if len(preview) < 400_000 else None
+    )
 
 
 def _result_text(result: Any) -> str:
@@ -405,7 +433,9 @@ class MCPManager:
             for s in self._servers.values()
         ]
 
-    async def call(self, qualified: str, args: Any, approvals: Approvals | None) -> tuple[str, bool]:
+    async def call(
+        self, qualified: str, args: Any, approvals: Approvals | None
+    ) -> tuple["str | ToolOutput", bool]:
         """Run a namespaced MCP tool. Returns (text, is_error); never raises."""
         found = self._tool(qualified)
         if found is None:
@@ -438,4 +468,4 @@ class MCPManager:
             return _describe(e), True
         is_error = bool(getattr(result, "is_error", False))
         TOOL_CALLS.labels(qualified, "error" if is_error else "ok").inc()
-        return _result_text(result), is_error
+        return _result(result), is_error

@@ -61,6 +61,20 @@ A voice agent has to wait for silence before it knows you're done, which is the 
 
 Measured with real speech played in real time (`scripts/bench_speculation.py`, 5 phrases, CPU): **endpoint → transcript 353 ms → 3 ms (median)**, identical transcripts. The Claude request is already in flight before the endpoint, so its first-token time overlaps the wait too. Speculation costs an extra (cancelled) API call only when you pause mid-sentence and carry on. Turn it off with `NOVA_SPECULATIVE=false`.
 
+## Vision: "what's on my screen?" (Phase 5)
+
+Ask *"what does this error mean?"*, *"summarise this page"* or *"which button do I click?"* and NOVA calls `look_at_screen`. It captures the whole monitor or just the **active window** (Win32 foreground window, DPI-aware), downsizes it and passes the image to Claude inside the tool result.
+
+| Step | Time (2560×1600 screen, CPU) |
+|---|---|
+| Grab framebuffer (mss) | ~40–90 ms |
+| Resize to 1920 px + JPEG encode + UI thumbnail | ~60–120 ms |
+| **Whole tool** | **160–220 ms**, 120–280 KB, ~2.9k image tokens |
+
+- **Resolution is a latency and cost knob.** Opus 5.5 reads images up to 2576 px on the long edge, and image tokens scale with pixel area (~1 per 28×28 patch). NOVA sends 1920 px by default: enough to read small UI text on a QHD/4K screen at about half the tokens of full resolution. Set `NOVA_VISION_MAX_EDGE` (e.g. 1280 for speed, 2576 for fine print).
+- **Rich tool results**: tools can return `ToolOutput` (content blocks plus a UI summary and preview). Images that MCP servers return now reach Claude as images too, instead of being dropped to `[image]`.
+- **Privacy**: screenshots are never written to disk. The action log shows a thumbnail of exactly what was captured. The prompt tells NOVA to look only when asked and never to read out passwords or private messages. Text inside the screenshot is treated as content, not instructions (prompt-injection defence). Disable entirely with `NOVA_VISION_ENABLED=false`. In Docker or on a headless server the tool fails gracefully.
+
 ## Long-term memory (RAG)
 
 NOVA remembers facts you tell it and answers from documents you upload (PDF, Markdown, text, HTML, CSV).
@@ -92,6 +106,7 @@ Rather than running a second always-on keyword model, the gate reuses the Whispe
 - 💻 **PC control**: open apps and websites, media/volume keys, system status (CPU, RAM, battery)
 - 🗣 **Wake word** ("Hey Nova") with a follow-up window and instant acknowledgement
 - 📚 **Long-term memory + chat with your documents** (hybrid RAG, automatic recall)
+- 👁 **Vision**: "what's on my screen?": screenshots of the screen or active window go to Claude as images, and you see a thumbnail of exactly what it saw
 - 🔌 **MCP client**: plug in Gmail, Calendar, GitHub, Spotify, filesystem… as Model Context Protocol servers, with a **spoken-confirmation guardrail** for anything that sends or changes data
 - ⏰ **Timers** that announce themselves out loud
 - 📊 **Observability**: per-turn latency breakdown in the UI, Prometheus metrics, structured logs
@@ -166,6 +181,7 @@ backend/
     agent/tools/       Typed tool registry, built-in tools, memory tools
     integrations/      mcp_client.py (MCP manager, stdio + HTTP, confirmation guardrail)
     memory/            embeddings.py (bge-small / hashing) · store.py (hybrid RAG) · ingest.py (PDF, chunking)
+    vision/            screen.py (mss capture, active window, resize, JPEG, thumbnail)
     voice/             stt.py (faster-whisper) · tts.py (Kokoro / edge) · chunker.py · wake.py
     metrics.py         Turn timers + Prometheus histograms
   tests/               pytest suite
@@ -202,7 +218,7 @@ frontend/
 - [x] Streaming STT partials + speculative LLM start during the endpoint wait (Phase 4)
 - [x] Long-term memory + chat with your documents, hybrid RAG (Phase 2)
 - [x] MCP client: plug in Gmail, Calendar, GitHub, Spotify… as MCP servers, with a confirmation guardrail (Phase 3)
-- [ ] Vision: "what's on my screen?" via screenshots
+- [x] Vision: "what's on my screen?" via screenshots (Phase 5)
 - [ ] Multi-agent routing (research / coding / system agents)
 - [ ] Desktop app (Tauri) with tray and global hotkey
 - [ ] Eval suite: task-success rate over scripted voice tasks

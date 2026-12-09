@@ -30,6 +30,15 @@ class ToolContext:
     approvals: Any = None  # app.integrations.Approvals: spoken yes before risky actions
 
 
+@dataclass
+class ToolOutput:
+    """A tool result richer than text, e.g. a screenshot for Claude to look at."""
+
+    content: list[dict[str, Any]]  # Messages API content blocks (text / image) for the tool_result
+    summary: str  # short text for logs and the UI
+    preview: str | None = None  # small data: URL shown in the UI
+
+
 ToolFn = Callable[[Any, ToolContext], Awaitable[Any]]
 
 # Strict tool schemas support a subset of JSON Schema. Range/length limits are
@@ -98,7 +107,7 @@ class ToolRegistry:
         # Sorted for a byte-stable prefix -> prompt-cache hits.
         return [self._tools[n].schema() for n in self.names()]
 
-    async def run(self, name: str, raw_input: Any, ctx: ToolContext) -> tuple[str, bool]:
+    async def run(self, name: str, raw_input: Any, ctx: ToolContext) -> tuple["str | ToolOutput", bool]:
         """Execute a tool. Returns (result_text, is_error); never raises."""
         tool = self._tools.get(name)
         if tool is None:
@@ -116,4 +125,6 @@ class ToolRegistry:
             TOOL_CALLS.labels(name, "error").inc()
             return f"{type(e).__name__}: {e}", True
         TOOL_CALLS.labels(name, "ok").inc()
-        return result if isinstance(result, str) else json.dumps(result, default=str), False
+        if isinstance(result, str | ToolOutput):
+            return result, False
+        return json.dumps(result, default=str), False

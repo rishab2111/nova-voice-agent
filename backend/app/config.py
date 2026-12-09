@@ -57,6 +57,12 @@ class Settings(BaseSettings):
     partial_interval_ms: int = 600  # min new audio between partial transcripts
     speculative: bool = True  # on a pause, transcribe + start Claude before the endpoint fires
 
+    # --- Vision ---
+    vision_enabled: bool = True  # allow the look_at_screen tool
+    # Long edge sent to Claude. Up to 2576 is accepted; cost and latency scale with pixel area
+    # (~2.9k image tokens at 1920x1200 vs ~1.3k at 1280x800). Small UI text needs >= 1600 on a 4K/QHD screen.
+    vision_max_edge: int = 1920
+
     # --- Integrations (MCP) ---
     # Claude Desktop-style {"mcpServers": {...}} file; missing file = no integrations
     mcp_config: str = "mcp_servers.json"

@@ -18,7 +18,7 @@ from typing import Any
 import anthropic
 
 from app.agent.prompts import system_prompt
-from app.agent.tools import ToolContext, ToolRegistry
+from app.agent.tools import ToolContext, ToolOutput, ToolRegistry
 from app.config import Settings
 
 log = logging.getLogger(__name__)
@@ -44,8 +44,9 @@ class ToolStart:
 class ToolEnd:
     name: str
     id: str
-    result: str
+    result: str  # text summary for the UI
     is_error: bool
+    preview: str | None = None  # e.g. thumbnail of a screenshot the model looked at
 
 
 @dataclass
@@ -178,11 +179,12 @@ class Agent:
                     yield ToolStart(b.name, b.input, b.id)
                 results = await asyncio.gather(*(self._run_tool(b.name, b.input, ctx) for b in tool_uses))
                 tool_results = []
-                for b, (text, is_error) in zip(tool_uses, results, strict=True):
-                    yield ToolEnd(b.name, b.id, text, is_error)
-                    block = {"type": "tool_result", "tool_use_id": b.id, "content": text}
-                    if is_error:
-                        block["is_error"] = True
+                for b, (out, is_error) in zip(tool_uses, results, strict=True):
+                    block = tool_result_block(b.id, out, is_error)
+                    if isinstance(out, ToolOutput):
+                        yield ToolEnd(b.name, b.id, out.summary, is_error, out.preview)
+                    else:
+                        yield ToolEnd(b.name, b.id, out, is_error)
                     tool_results.append(block)
                 # All results for one assistant turn go back in a single user message.
                 history.append({"role": "user", "content": tool_results})
@@ -190,10 +192,18 @@ class Agent:
         finally:
             _close_interrupted_turn(history, "".join(spoken))
 
-    async def _run_tool(self, name: str, args: Any, ctx: ToolContext) -> tuple[str, bool]:
+    async def _run_tool(self, name: str, args: Any, ctx: ToolContext) -> tuple[str | ToolOutput, bool]:
         if name not in self.tools and self.mcp is not None and name in self.mcp:
             return await self.mcp.call(name, args, ctx.approvals)
         return await self.tools.run(name, args, ctx)
+
+
+def tool_result_block(tool_use_id: str, out: str | ToolOutput, is_error: bool) -> dict[str, Any]:
+    content = out.content if isinstance(out, ToolOutput) else out
+    block: dict[str, Any] = {"type": "tool_result", "tool_use_id": tool_use_id, "content": content}
+    if is_error:
+        block["is_error"] = True
+    return block
 
 
 def _error_results(tool_uses: list[Any], message: str) -> dict[str, Any]:

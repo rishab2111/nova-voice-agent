@@ -14,3 +14,5 @@ fastembed>=0.5
 pypdf>=5.0
 python-multipart>=0.0.18
 mcp>=2.3
+mss>=10.0
+pillow>=10.0
