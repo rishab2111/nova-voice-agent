@@ -57,10 +57,17 @@ AgentEvent = TextDelta | ToolStart | ToolEnd | TurnDone
 
 
 class Agent:
-    def __init__(self, settings: Settings, tools: ToolRegistry, client: anthropic.AsyncAnthropic):
+    def __init__(
+        self,
+        settings: Settings,
+        tools: ToolRegistry,
+        client: anthropic.AsyncAnthropic,
+        mcp: Any = None,  # app.integrations.MCPManager: tools from connected MCP servers
+    ):
         self.s = settings
         self.tools = tools
         self.client = client
+        self.mcp = mcp
         self._system = system_prompt(settings)
         self._tool_defs: list[dict[str, Any]] = tools.schemas()
         if settings.llm_web_search:
@@ -75,7 +82,8 @@ class Agent:
             "model": self.s.llm_model,
             "max_tokens": self.s.llm_max_tokens,
             "system": self._system,
-            "tools": self._tool_defs,
+            # Built-in tools first (stable cache prefix), then whatever MCP servers are connected now.
+            "tools": self._tool_defs + (self.mcp.schemas() if self.mcp else []),
             "messages": history,
             "output_config": {"effort": self.s.llm_effort},
             "cache_control": {"type": "ephemeral"},  # cache system + tools + history prefix
@@ -161,7 +169,7 @@ class Agent:
 
                 for b in tool_uses:
                     yield ToolStart(b.name, b.input, b.id)
-                results = await asyncio.gather(*(self.tools.run(b.name, b.input, ctx) for b in tool_uses))
+                results = await asyncio.gather(*(self._run_tool(b.name, b.input, ctx) for b in tool_uses))
                 tool_results = []
                 for b, (text, is_error) in zip(tool_uses, results, strict=True):
                     yield ToolEnd(b.name, b.id, text, is_error)
@@ -174,6 +182,11 @@ class Agent:
             yield TurnDone(stop_reason)
         finally:
             _close_interrupted_turn(history, "".join(spoken))
+
+    async def _run_tool(self, name: str, args: Any, ctx: ToolContext) -> tuple[str, bool]:
+        if name not in self.tools and self.mcp is not None and name in self.mcp:
+            return await self.mcp.call(name, args, ctx.approvals)
+        return await self.tools.run(name, args, ctx)
 
 
 def _error_results(tool_uses: list[Any], message: str) -> dict[str, Any]:

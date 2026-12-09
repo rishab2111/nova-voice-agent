@@ -65,7 +65,7 @@ export function MemoryPanel({ apiUrl, version }: { apiUrl: string; version: numb
 
   return (
     <section
-      className={`panel flex min-h-0 flex-1 flex-col transition ${dragging ? "border-cyan-400/70 bg-cyan-500/5" : ""}`}
+      className={`panel flex min-h-44 flex-1 flex-col transition ${dragging ? "border-cyan-400/70 bg-cyan-500/5" : ""}`}
       onDragOver={(e) => {
         e.preventDefault();
         setDragging(true);

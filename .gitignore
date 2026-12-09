@@ -10,3 +10,6 @@ node_modules/
 .next/
 frontend/next-env.d.ts
 *.tsbuildinfo
+
+# MCP server config (may contain tokens); see backend/mcp_servers.example.json
+backend/mcp_servers.json

@@ -21,6 +21,7 @@ if os.environ.get("ANTHROPIC_API_KEY") == "":
 from app.agent.agent import Agent  # noqa: E402
 from app.agent.tools import registry  # noqa: E402
 from app.config import Settings, get_settings  # noqa: E402
+from app.integrations import MCPManager  # noqa: E402
 from app.memory import FastEmbedder, MemoryStore  # noqa: E402
 from app.memory.ingest import chunk_text, extract_text  # noqa: E402
 from app.session import VoiceSession  # noqa: E402
@@ -49,8 +50,10 @@ def create_memory(s: Settings) -> MemoryStore | None:
 async def lifespan(app: FastAPI):
     stt = WhisperSTT(settings)
     client = anthropic.AsyncAnthropic(max_retries=1)
-    agent = Agent(settings, registry, client)
-    app.state.stt, app.state.agent = stt, agent
+    mcp = MCPManager.from_file(settings.mcp_config)
+    await mcp.start()  # connects in the background; never blocks startup
+    agent = Agent(settings, registry, client, mcp=mcp)
+    app.state.stt, app.state.agent, app.state.mcp = stt, agent, mcp
     app.state.llm_ok = False
 
     async def warm_llm() -> None:
@@ -71,10 +74,11 @@ async def lifespan(app: FastAPI):
     app.state.tts, app.state.memory = tts, memory
     log.info("NOVA ready - tools: %s", ", ".join(registry.names()))
     yield
+    await mcp.stop()
     await client.close()
 
 
-app = FastAPI(title="NOVA", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="NOVA", version="0.3.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"]
 )
@@ -89,6 +93,7 @@ async def health() -> dict:
         "tts": app.state.tts.name,
         "llm": {"model": settings.llm_model, "reachable": app.state.llm_ok},
         "memory": {"enabled": memory is not None, "items": len(memory) if memory else 0},
+        "integrations": {s["name"]: s["status"] for s in app.state.mcp.status()},
     }
 
 
@@ -99,7 +104,21 @@ async def metrics() -> Response:
 
 @app.get("/api/tools")
 async def tools() -> list[dict]:
-    return [{"name": t["name"], "description": t["description"]} for t in registry.schemas()]
+    schemas = registry.schemas() + app.state.mcp.schemas()
+    return [{"name": t["name"], "description": t["description"]} for t in schemas]
+
+
+# ---------------------------------------------------------------- MCP integrations
+@app.get("/api/integrations")
+async def integrations() -> list[dict]:
+    return app.state.mcp.status()
+
+
+@app.post("/api/integrations/{name}/reconnect")
+async def reconnect_integration(name: str) -> dict:
+    if not await app.state.mcp.reconnect(name):
+        raise HTTPException(404, f"No integration named {name}")
+    return next(s for s in app.state.mcp.status() if s["name"] == name)
 
 
 # ---------------------------------------------------------------- memory & documents

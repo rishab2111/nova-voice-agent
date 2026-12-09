@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     # After a reply, keep listening this long without needing the wake word
     followup_seconds: float = 8.0
 
+    # --- Integrations (MCP) ---
+    # Claude Desktop-style {"mcpServers": {...}} file; missing file = no integrations
+    mcp_config: str = "mcp_servers.json"
+
     # --- Server ---
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
     data_dir: str = "data"

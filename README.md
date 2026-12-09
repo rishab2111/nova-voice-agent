@@ -13,7 +13,7 @@ The architecture is built around one number: **time from when you stop talking t
 │                          │              │                                        ▼            │
 │                          │              │        Claude agent loop (streaming, tool use)       │
 │ Gapless clip scheduler   │◀──audio──────│  tokens ─▶ sentence chunker ─▶ Kokoro TTS (ONNX)     │
-│ Orb · transcript · HUD   │◀──events─────│  tools: apps · web · media · timers · memory · search│
+│ Orb · transcript · HUD   │◀──events─────│  tools: built-ins + any MCP server (stdio / HTTP)    │
 │ Memory panel (upload)    │──REST───────▶│  /api/documents · /api/memories (SQLite + FTS5)      │
 └──────────────────────────┘              │  Prometheus /metrics · per-turn latency breakdown    │
                                           └──────────────────────────────────────────────────────┘
@@ -75,10 +75,31 @@ Rather than running a second always-on keyword model, the gate reuses the Whispe
 - 💻 **PC control**: open apps and websites, media/volume keys, system status (CPU, RAM, battery)
 - 🗣 **Wake word** ("Hey Nova") with a follow-up window and instant acknowledgement
 - 📚 **Long-term memory + chat with your documents** (hybrid RAG, automatic recall)
+- 🔌 **MCP client**: plug in Gmail, Calendar, GitHub, Spotify, filesystem… as Model Context Protocol servers, with a **spoken-confirmation guardrail** for anything that sends or changes data
 - ⏰ **Timers** that announce themselves out loud
 - 📊 **Observability**: per-turn latency breakdown in the UI, Prometheus metrics, structured logs
 - 🧪 **Tests**: chunker, tool validation and safety, history repair after interruption, and a full WebSocket pipeline test with fakes
 - 🐳 **Docker Compose** + **GitHub Actions CI** (lint, format, tests, type-check, build)
+
+## Integrations (MCP)
+
+NOVA is an **MCP client**, so any [Model Context Protocol](https://modelcontextprotocol.io) server becomes a set of voice-controllable tools with no code changes. Copy `backend/mcp_servers.example.json` to `backend/mcp_servers.json` (gitignored) and list your servers in the same format Claude Desktop uses:
+
+```json
+{
+  "mcpServers": {
+    "files":  { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "${USERPROFILE}/Documents"] },
+    "github": { "url": "https://api.githubcopilot.com/mcp/", "headers": { "Authorization": "Bearer ${GITHUB_TOKEN}" } },
+    "todo":   { "command": "python", "args": ["tests/fixtures/demo_mcp_server.py"], "confirm": "auto" }
+  }
+}
+```
+
+- **Transports**: stdio (local processes; `npx`, `uvx`, `python`) and Streamable HTTP (remote servers with headers). `${VAR}` is expanded from the environment, so tokens live in `.env`, not in the config.
+- **Isolation**: each server runs in its own task and connects in the background. A server that crashes or is missing never blocks startup or other servers; its stderr shows in the UI. Tools are namespaced `server__tool`.
+- **Spoken-confirmation guardrail**: tools that send or change something (MCP `destructiveHint`, or names like `send_*`, `create_*`, `delete_*`, `merge_*`) are **not executed on the first call**. NOVA reads the action back ("I'll email Priya 'running late'. Shall I go ahead?"), and only a clear spoken *yes* on the next turn unlocks **that exact call, once**, with the same tool and identical arguments. This is enforced in code rather than in the prompt, so a prompt injection hidden in an email or web page can't get the model to send something you never approved. Override per server with `"confirm": "always" | "never"`.
+- **Validation**: arguments are checked against each tool's JSON Schema before the call. Results are flattened to text and capped at 8 KB to keep turns fast.
+- **UI**: the Integrations panel shows status, connect time, tools ("asks first" badges), errors and a reconnect button. The action log shows *awaiting your yes* on guarded calls.
 
 ## Quick start (Windows / macOS / Linux)
 
@@ -125,6 +146,7 @@ backend/
     agent/agent.py     Streaming Claude tool-use loop (async generator of events)
     agent/prompts.py   Voice-first system prompt (byte-stable for caching)
     agent/tools/       Typed tool registry, built-in tools, memory tools
+    integrations/      mcp_client.py (MCP manager, stdio + HTTP, confirmation guardrail)
     memory/            embeddings.py (bge-small / hashing) · store.py (hybrid RAG) · ingest.py (PDF, chunking)
     voice/             stt.py (faster-whisper) · tts.py (Kokoro / edge) · chunker.py · wake.py
     metrics.py         Turn timers + Prometheus histograms
@@ -135,7 +157,7 @@ frontend/
   lib/voice-client.ts  WebSocket, mic capture, VAD, gapless playback, barge-in
   lib/vad.ts           Adaptive energy VAD
   public/mic-processor.js  AudioWorklet (16 kHz PCM frames + RMS)
-  components/          Orb (canvas, audio-reactive) · Transcript · ToolLog · LatencyPanel · MemoryPanel
+  components/          Orb (canvas, audio-reactive) · Transcript · ToolLog · LatencyPanel · MemoryPanel · IntegrationsPanel
 ```
 
 ## REST API
@@ -147,6 +169,7 @@ frontend/
 | `GET /api/tools` | Registered agent tools |
 | `GET/POST /api/documents`, `DELETE /api/documents/{name}` | List, upload (multipart) and delete documents |
 | `GET /api/memories`, `DELETE /api/memories/{id}` | List and delete saved facts |
+| `GET /api/integrations`, `POST /api/integrations/{name}/reconnect` | MCP server status and tools; reconnect one |
 
 ## WebSocket protocol
 
@@ -160,7 +183,7 @@ frontend/
 - [x] Wake word ("Hey Nova") with follow-up window (Phase 2)
 - [ ] Streaming STT partials, to start the LLM speculatively before you finish
 - [x] Long-term memory + chat with your documents, hybrid RAG (Phase 2)
-- [ ] MCP client, to plug in Gmail, Calendar, GitHub and Spotify as MCP servers
+- [x] MCP client: plug in Gmail, Calendar, GitHub, Spotify… as MCP servers, with a confirmation guardrail (Phase 3)
 - [ ] Vision: "what's on my screen?" via screenshots
 - [ ] Multi-agent routing (research / coding / system agents)
 - [ ] Desktop app (Tauri) with tray and global hotkey

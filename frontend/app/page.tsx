@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { IntegrationsPanel } from "@/components/IntegrationsPanel";
 import { LatencyPanel } from "@/components/LatencyPanel";
 import { MemoryPanel } from "@/components/MemoryPanel";
 import { Orb } from "@/components/Orb";
@@ -85,10 +86,11 @@ export default function Home() {
       </header>
 
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[1fr_1.2fr_1fr]">
-        <div className="flex min-h-0 flex-col gap-4">
+        <div className="flex min-h-0 flex-col gap-4 overflow-y-auto pr-1">
           <LatencyPanel metrics={snap.metrics} endSilenceMs={snap.endSilenceMs} />
           <ToolLog tools={snap.tools} />
           <MemoryPanel apiUrl={API_URL} version={snap.memoryVersion} />
+          <IntegrationsPanel apiUrl={API_URL} />
         </div>
 
         <div className="flex flex-col items-center justify-center gap-6">

@@ -26,6 +26,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from app.agent.agent import Agent, TextDelta, ToolEnd, ToolStart, TurnDone
 from app.agent.tools import ToolContext
 from app.config import Settings
+from app.integrations import Approvals
 from app.metrics import (
     FIRST_AUDIO_SECONDS,
     LLM_TTFT_SECONDS,
@@ -67,7 +68,12 @@ class VoiceSession:
         self._send_lock = asyncio.Lock()
         self._tts_sem = asyncio.Semaphore(TTS_CONCURRENCY)
         self.memory = memory
-        self.ctx = ToolContext(data_dir=Path(settings.data_dir), notify=self._on_tool_notify, memory=memory)
+        self.ctx = ToolContext(
+            data_dir=Path(settings.data_dir),
+            notify=self._on_tool_notify,
+            memory=memory,
+            approvals=Approvals(),
+        )
         self.wake = WakeGate(settings.assistant_name, settings.wake_aliases)
         self.wake_mode = False
         self.awake_until = 0.0
@@ -195,6 +201,8 @@ class VoiceSession:
         def speak(sentence: str) -> None:
             clips.put_nowait(asyncio.create_task(self._synth(sentence)))
 
+        if self.ctx.approvals.on_user_turn(text):
+            log.info("user confirmed pending action(s)")
         memory_context = await self._recall(text, timer)
         try:
             run = self.agent.run_turn(self.history, text, self.ctx, memory_context=memory_context)

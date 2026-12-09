@@ -27,6 +27,7 @@ class ToolContext:
     notify: Callable[[dict[str, Any]], Awaitable[None]]
     background: set = field(default_factory=set)  # strong refs to background tasks
     memory: Any = None  # app.memory.MemoryStore, when enabled
+    approvals: Any = None  # app.integrations.Approvals: spoken yes before risky actions
 
 
 ToolFn = Callable[[Any, ToolContext], Awaitable[Any]]
