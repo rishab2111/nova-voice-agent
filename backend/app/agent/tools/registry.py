@@ -26,6 +26,7 @@ class ToolContext:
     data_dir: Path
     notify: Callable[[dict[str, Any]], Awaitable[None]]
     background: set = field(default_factory=set)  # strong refs to background tasks
+    memory: Any = None  # app.memory.MemoryStore, when enabled
 
 
 ToolFn = Callable[[Any, ToolContext], Awaitable[Any]]

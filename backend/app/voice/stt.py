@@ -76,6 +76,7 @@ class WhisperSTT:
             condition_on_previous_text=False,
             without_timestamps=True,
             vad_filter=False,  # endpointing already happens client-side
+            hotwords=f"Hey {self.settings.assistant_name}",  # bias decoding toward the wake phrase
         )
         text = " ".join(seg.text.strip() for seg in segments).strip()
         return _drop_hallucinations(text)

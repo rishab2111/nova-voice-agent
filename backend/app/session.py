@@ -16,6 +16,7 @@ import base64
 import contextlib
 import json
 import logging
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from app.metrics import (
 from app.voice.chunker import SentenceChunker
 from app.voice.stt import SAMPLE_RATE, WhisperSTT
 from app.voice.tts import TTS
+from app.voice.wake import WakeGate
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +46,15 @@ TTS_CONCURRENCY = 3
 
 
 class VoiceSession:
-    def __init__(self, ws: WebSocket, settings: Settings, agent: Agent, stt: WhisperSTT, tts: TTS):
+    def __init__(
+        self,
+        ws: WebSocket,
+        settings: Settings,
+        agent: Agent,
+        stt: WhisperSTT,
+        tts: TTS,
+        memory: Any = None,
+    ):
         self.ws = ws
         self.s = settings
         self.agent = agent
@@ -56,7 +66,11 @@ class VoiceSession:
         self.turn_id: str | None = None
         self._send_lock = asyncio.Lock()
         self._tts_sem = asyncio.Semaphore(TTS_CONCURRENCY)
-        self.ctx = ToolContext(data_dir=Path(settings.data_dir), notify=self._on_tool_notify)
+        self.memory = memory
+        self.ctx = ToolContext(data_dir=Path(settings.data_dir), notify=self._on_tool_notify, memory=memory)
+        self.wake = WakeGate(settings.assistant_name, settings.wake_aliases)
+        self.wake_mode = False
+        self.awake_until = 0.0
 
     # ------------------------------------------------------------------ I/O
     async def send(self, msg: dict[str, Any]) -> None:
@@ -98,6 +112,7 @@ class VoiceSession:
             self.audio.clear()
             if self.turn_task and not self.turn_task.done():
                 await self._cancel_turn()  # barge-in
+                self._open_followup()  # the user is mid-conversation: no wake word needed
                 await self.send({"type": "interrupted"})
             await self.send({"type": "state", "state": "listening"})
         elif kind == "speech_end":
@@ -110,6 +125,13 @@ class VoiceSession:
             await self._cancel_turn()
             await self.send({"type": "interrupted"})
             await self.send({"type": "state", "state": "idle"})
+        elif kind == "config":
+            self.wake_mode = bool(msg.get("wake_word", self.wake_mode))
+            await self.send({"type": "wake", "enabled": self.wake_mode, "awake_ms": self._awake_ms()})
+        elif kind == "playback_done":
+            if time.monotonic() < self.awake_until:  # follow-up window counts from when audio ends
+                self._open_followup()
+                await self.send({"type": "wake", "enabled": self.wake_mode, "awake_ms": self._awake_ms()})
         elif kind == "reset":
             await self._cancel_turn()
             self.history.clear()
@@ -139,15 +161,29 @@ class VoiceSession:
                     await self.send({"type": "state", "state": "idle"})
                     return
             assert text is not None
+            if audio is not None and self.wake_mode and not self._awake():
+                command = self.wake.strip(text)
+                if command is None:  # no wake phrase: not for us
+                    await self.send({"type": "ignored", "text": text})
+                    await self.send({"type": "state", "state": "idle"})
+                    return
+                if not command:  # just "Hey Nova": acknowledge instantly, no LLM call
+                    await self.send({"type": "transcript", "turn_id": turn_id, "text": text})
+                    await self._say(turn_id, "Yes?", timer)
+                    return
+                text = command
             await self.send({"type": "transcript", "turn_id": turn_id, "text": text})
             await self.send({"type": "state", "state": "thinking"})
             await self._respond(turn_id, text, timer)
+            self._open_followup()
+            await self.send({"type": "wake", "enabled": self.wake_mode, "awake_ms": self._awake_ms()})
             TURNS.labels("ok").inc()
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.exception("turn %s failed", turn_id)
             TURNS.labels("error").inc()
+            self._open_followup()  # the user is engaged; don't make them repeat the wake word
             await self.send({"type": "error", "message": _friendly_error(e)})
             await self.send({"type": "state", "state": "idle"})
 
@@ -159,12 +195,14 @@ class VoiceSession:
         def speak(sentence: str) -> None:
             clips.put_nowait(asyncio.create_task(self._synth(sentence)))
 
+        memory_context = await self._recall(text, timer)
         try:
-            async with contextlib.aclosing(self.agent.run_turn(self.history, text, self.ctx)) as events:
+            run = self.agent.run_turn(self.history, text, self.ctx, memory_context=memory_context)
+            async with contextlib.aclosing(run) as events:
                 async for ev in events:
                     if isinstance(ev, TextDelta):
                         if "llm_first_token" not in timer.marks:
-                            LLM_TTFT_SECONDS.observe(timer.since("stt") / 1000)
+                            LLM_TTFT_SECONDS.observe(timer.since("recall") / 1000)
                             timer.mark("llm_first_token")
                         await self.send({"type": "assistant_delta", "turn_id": turn_id, "text": ev.text})
                         for sentence in chunker.feed(ev.text):
@@ -238,6 +276,53 @@ class VoiceSession:
                 }
             )
             seq += 1
+
+    # ------------------------------------------------------------------ wake word
+    def _awake(self) -> bool:
+        return time.monotonic() < self.awake_until
+
+    def _awake_ms(self) -> int:
+        return max(0, round((self.awake_until - time.monotonic()) * 1000))
+
+    def _open_followup(self) -> None:
+        self.awake_until = time.monotonic() + self.s.followup_seconds
+
+    async def _say(self, turn_id: str, sentence: str, timer: TurnTimer) -> None:
+        """Speak a fixed phrase without calling the LLM (e.g. 'Yes?' after a bare wake word)."""
+        await self.send({"type": "assistant_delta", "turn_id": turn_id, "text": sentence})
+        clip = await self.tts.synthesize(sentence)
+        timer.mark("first_audio")
+        await self.send({"type": "state", "state": "speaking"})
+        await self.send(
+            {"type": "audio", "turn_id": turn_id, "seq": 0, "text": sentence,
+             "data": base64.b64encode(clip).decode()}
+        )  # fmt: skip
+        self._open_followup()
+        await self.send({"type": "wake", "enabled": self.wake_mode, "awake_ms": self._awake_ms()})
+        await self.send({"type": "turn_end", "turn_id": turn_id, "metrics": timer.summary()})
+
+    # ------------------------------------------------------------------ memory
+    async def _recall(self, text: str, timer: TurnTimer) -> str | None:
+        """Attach the most relevant memories / document excerpts to the user turn (~5-15 ms)."""
+        if self.memory is None or not len(self.memory):
+            timer.mark("recall")
+            return None
+        hits = await self.memory.search(text, k=self.s.recall_max_items)
+        timer.mark("recall")
+        floor = self.s.recall_min_similarity
+        # Keyword agreement (BM25) lets a slightly weaker semantic match through.
+        hits = [h for h in hits if h.similarity >= floor or (h.lexical and h.similarity >= floor - 0.1)]
+        if not hits:
+            return None
+        await self.send(
+            {"type": "recall", "items": [{"id": h.id, "kind": h.kind, "source": h.source,
+                                          "similarity": round(h.similarity, 2)} for h in hits]}
+        )  # fmt: skip
+        lines = []
+        for h in hits:
+            label = f"memory #{h.id}" if h.kind == "memory" else f"document {h.source!r}"
+            lines.append(f"- [{label}] {h.text[:700]}")
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------ tool callbacks
     async def _on_tool_notify(self, event: dict[str, Any]) -> None:

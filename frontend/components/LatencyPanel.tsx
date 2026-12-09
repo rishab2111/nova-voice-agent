@@ -14,12 +14,14 @@ export function LatencyPanel({ metrics, endSilenceMs }: { metrics: TurnMetrics[]
   const last = metrics[metrics.length - 1];
   const s = last?.server ?? {};
   const stt = s.stt;
-  const llm = s.llm_first_token !== undefined ? s.llm_first_token - (stt ?? 0) : undefined;
+  const recall = s.recall !== undefined ? s.recall - (stt ?? 0) : undefined;
+  const llm = s.llm_first_token !== undefined ? s.llm_first_token - (s.recall ?? stt ?? 0) : undefined;
   const tts = s.first_audio !== undefined && s.llm_first_token !== undefined ? s.first_audio - s.llm_first_token : undefined;
   const perceived = metrics.map((m) => m.perceivedMs).filter((v): v is number => v !== undefined);
 
   const stages = [
     { label: "Speech → text", value: stt, color: "bg-cyan-400" },
+    { label: "Memory recall (RAG)", value: recall, color: "bg-emerald-400" },
     { label: "LLM first token", value: llm, color: "bg-violet-400" },
     { label: "First sentence TTS", value: tts, color: "bg-sky-400" },
   ];

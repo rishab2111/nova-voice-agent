@@ -8,7 +8,8 @@ RUN pip install -r requirements.txt
 # Bake models into the image so the container starts warm (no first-request download).
 COPY scripts ./scripts
 RUN python -m scripts.download_models \
- && python -c "from faster_whisper import WhisperModel; WhisperModel('base.en', device='cpu', compute_type='int8')"
+ && python -c "from faster_whisper import WhisperModel; WhisperModel('base.en', device='cpu', compute_type='int8')" \
+ && python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-small-en-v1.5', cache_dir='models/fastembed')"
 
 COPY app ./app
 RUN useradd --create-home nova && mkdir -p data && chown -R nova /app

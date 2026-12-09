@@ -88,7 +88,11 @@ class Agent:
         return params
 
     async def run_turn(
-        self, history: list[dict[str, Any]], user_text: str, ctx: ToolContext
+        self,
+        history: list[dict[str, Any]],
+        user_text: str,
+        ctx: ToolContext,
+        memory_context: str | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Append the user turn to `history`, stream the reply, run tools, repeat.
 
@@ -103,6 +107,11 @@ class Agent:
                 "content": [
                     {"type": "text", "text": user_text},
                     {"type": "text", "text": f"<context>local time: {now}</context>"},
+                    *(
+                        [{"type": "text", "text": f"<memory>\n{memory_context}\n</memory>"}]
+                        if memory_context
+                        else []
+                    ),
                 ],
             }
         )

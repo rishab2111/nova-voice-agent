@@ -15,6 +15,8 @@ class FakeSTT:
     ready = True
 
     async def transcribe(self, pcm: bytes) -> str:
+        if pcm.startswith(b"SAY:"):  # lets tests choose what was "heard"
+            return pcm[4:].decode()
         return "what time is it" if pcm else ""
 
 
@@ -27,7 +29,11 @@ class FakeTTS:
 
 
 class FakeAgent:
-    async def run_turn(self, history, text, ctx):
+    def __init__(self):
+        self.calls: list[tuple[str, str | None]] = []
+
+    async def run_turn(self, history, text, ctx, memory_context=None):
+        self.calls.append((text, memory_context))
         history.append({"role": "user", "content": text})
         yield TextDelta("Let me check, one moment. ")
         yield ToolStart("get_datetime", {}, "t1")
@@ -39,19 +45,20 @@ class FakeAgent:
 
 
 class SlowAgent:
-    async def run_turn(self, history, text, ctx):
+    async def run_turn(self, history, text, ctx, memory_context=None):
         yield TextDelta("This is a long answer that keeps going, ")
         await asyncio.sleep(10)
         yield TextDelta("never reached.")
 
 
-def make_client(agent) -> TestClient:
+def make_client(agent, memory=None) -> TestClient:
     app = FastAPI()
 
     @app.websocket("/ws")
     async def ws(websocket: WebSocket):
         await websocket.accept()
-        await VoiceSession(websocket, Settings(data_dir="."), agent, FakeSTT(), FakeTTS()).run()
+        settings = Settings(data_dir=".", followup_seconds=8)
+        await VoiceSession(websocket, settings, agent, FakeSTT(), FakeTTS(), memory).run()
 
     return TestClient(app)
 
@@ -92,3 +99,55 @@ def test_barge_in_cancels_turn():
         ws.send_text(json.dumps({"type": "speech_start"}))
         msgs = collect_until(ws, "interrupted")
         assert not any(m["type"] == "turn_end" for m in msgs)
+
+
+def say(ws, heard: str) -> None:
+    ws.send_text(json.dumps({"type": "speech_start"}))
+    ws.send_bytes(b"SAY:" + heard.encode())
+    ws.send_text(json.dumps({"type": "speech_end"}))
+
+
+def test_wake_word_gates_commands_then_follow_up_is_free():
+    agent = FakeAgent()
+    with make_client(agent).websocket_connect("/ws") as ws:
+        ws.receive_text()
+        ws.send_text(json.dumps({"type": "config", "wake_word": True}))
+        assert collect_until(ws, "wake")[-1]["enabled"] is True
+
+        say(ws, "so anyway I told him the price")
+        assert collect_until(ws, "ignored")[-1]["text"] == "so anyway I told him the price"
+
+        say(ws, "Hey Nova, what time is it?")
+        msgs = collect_until(ws, "turn_end")
+        assert [m["text"] for m in msgs if m["type"] == "transcript"] == ["What time is it?"]
+
+        say(ws, "and what day is it")  # inside the follow-up window: no wake word needed
+        msgs = collect_until(ws, "turn_end")
+        assert agent.calls[-1][0] == "and what day is it"
+
+
+def test_bare_wake_word_answers_instantly_without_llm():
+    agent = FakeAgent()
+    with make_client(agent).websocket_connect("/ws") as ws:
+        ws.receive_text()
+        ws.send_text(json.dumps({"type": "config", "wake_word": True}))
+        collect_until(ws, "wake")
+        say(ws, "Hey Nova")
+        msgs = collect_until(ws, "turn_end")
+        assert [m["text"] for m in msgs if m["type"] == "audio"] == ["Yes?"]
+        assert agent.calls == []
+
+
+def test_relevant_memories_are_recalled_into_the_turn(tmp_path):
+    from app.memory import HashEmbedder, MemoryStore
+
+    store = MemoryStore(tmp_path / "m.db", HashEmbedder())
+    asyncio.run(store.add(["The user's exam is on Friday at 9am"], "memory", "chat"))
+    agent = FakeAgent()
+    with make_client(agent, store).websocket_connect("/ws") as ws:
+        ws.receive_text()
+        ws.send_text(json.dumps({"type": "text", "text": "when is the exam on friday"}))
+        msgs = collect_until(ws, "turn_end")
+    assert any(m["type"] == "recall" for m in msgs)
+    assert "Friday at 9am" in agent.calls[0][1]
+    assert "recall" in msgs[-1]["metrics"]

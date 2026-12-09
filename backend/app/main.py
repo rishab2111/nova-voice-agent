@@ -4,10 +4,11 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path, PurePath
 
 import anthropic
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -19,7 +20,9 @@ if os.environ.get("ANTHROPIC_API_KEY") == "":
 
 from app.agent.agent import Agent  # noqa: E402
 from app.agent.tools import registry  # noqa: E402
-from app.config import get_settings  # noqa: E402
+from app.config import Settings, get_settings  # noqa: E402
+from app.memory import FastEmbedder, MemoryStore  # noqa: E402
+from app.memory.ingest import chunk_text, extract_text  # noqa: E402
 from app.session import VoiceSession  # noqa: E402
 from app.voice.stt import WhisperSTT  # noqa: E402
 from app.voice.tts import create_tts  # noqa: E402
@@ -27,6 +30,19 @@ from app.voice.tts import create_tts  # noqa: E402
 settings = get_settings()
 logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 log = logging.getLogger("nova")
+
+
+def create_memory(s: Settings) -> MemoryStore | None:
+    if not s.memory_enabled:
+        return None
+    try:
+        embedder = FastEmbedder(s.embedding_model)
+        store = MemoryStore(Path(s.data_dir) / "memory.db", embedder)
+        log.info("Memory ready: %d items (%s)", len(store), s.embedding_model)
+        return store
+    except Exception:
+        log.warning("Memory disabled: could not load embeddings", exc_info=True)
+        return None
 
 
 @asynccontextmanager
@@ -45,17 +61,20 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             log.warning("Claude API prewarm failed: %s", e)
 
-    # Load Whisper + TTS models and warm the API connection, all in parallel.
-    _, tts, _ = await asyncio.gather(
-        asyncio.to_thread(stt.load), asyncio.to_thread(create_tts, settings), warm_llm()
+    # Load Whisper, TTS and embedding models and warm the API connection, all in parallel.
+    _, tts, memory, _ = await asyncio.gather(
+        asyncio.to_thread(stt.load),
+        asyncio.to_thread(create_tts, settings),
+        asyncio.to_thread(create_memory, settings),
+        warm_llm(),
     )
-    app.state.tts = tts
+    app.state.tts, app.state.memory = tts, memory
     log.info("NOVA ready - tools: %s", ", ".join(registry.names()))
     yield
     await client.close()
 
 
-app = FastAPI(title="NOVA", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="NOVA", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"]
 )
@@ -63,11 +82,13 @@ app.add_middleware(
 
 @app.get("/health")
 async def health() -> dict:
+    memory = app.state.memory
     return {
         "status": "ok",
         "stt": {"ready": app.state.stt.ready, "model": settings.stt_model, "device": app.state.stt.device},
         "tts": app.state.tts.name,
         "llm": {"model": settings.llm_model, "reachable": app.state.llm_ok},
+        "memory": {"enabled": memory is not None, "items": len(memory) if memory else 0},
     }
 
 
@@ -81,8 +102,59 @@ async def tools() -> list[dict]:
     return [{"name": t["name"], "description": t["description"]} for t in registry.schemas()]
 
 
+# ---------------------------------------------------------------- memory & documents
+def _memory() -> MemoryStore:
+    if app.state.memory is None:
+        raise HTTPException(503, "Memory is disabled")
+    return app.state.memory
+
+
+@app.get("/api/memories")
+async def list_memories() -> list[dict]:
+    return _memory().list_memories()
+
+
+@app.delete("/api/memories/{item_id}")
+async def delete_memory(item_id: int) -> dict:
+    if not await _memory().delete(item_id=item_id, kind="memory"):
+        raise HTTPException(404, "No such memory")
+    return {"deleted": item_id}
+
+
+@app.get("/api/documents")
+async def list_documents() -> list[dict]:
+    return _memory().list_documents()
+
+
+@app.post("/api/documents")
+async def upload_document(file: UploadFile) -> dict:
+    store = _memory()
+    name = PurePath(file.filename or "document.txt").name
+    data = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
+    if len(data) > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, f"File larger than {settings.max_upload_mb} MB")
+    try:
+        text = await asyncio.to_thread(extract_text, name, data)
+    except ValueError as e:
+        raise HTTPException(415, str(e)) from e
+    chunks = chunk_text(text)
+    if not chunks:
+        raise HTTPException(422, "No text could be extracted from this file")
+    await store.delete(kind="doc", source=name)  # re-upload replaces the old version
+    ids = await store.add(chunks, kind="doc", source=name)
+    log.info("Indexed %s: %d chunks", name, len(ids))
+    return {"name": name, "chunks": len(ids), "characters": len(text)}
+
+
+@app.delete("/api/documents/{name}")
+async def delete_document(name: str) -> dict:
+    if not await _memory().delete(kind="doc", source=name):
+        raise HTTPException(404, "No such document")
+    return {"deleted": name}
+
+
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket) -> None:
     await ws.accept()
-    session = VoiceSession(ws, settings, app.state.agent, app.state.stt, app.state.tts)
+    session = VoiceSession(ws, settings, app.state.agent, app.state.stt, app.state.tts, app.state.memory)
     await session.run()

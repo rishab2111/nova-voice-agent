@@ -2,12 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { LatencyPanel } from "@/components/LatencyPanel";
+import { MemoryPanel } from "@/components/MemoryPanel";
 import { Orb } from "@/components/Orb";
 import { ToolLog } from "@/components/ToolLog";
 import { Transcript } from "@/components/Transcript";
 import { VoiceClient } from "@/lib/voice-client";
 
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8000/ws";
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? WS_URL.replace(/^ws/, "http").replace(/\/ws$/, "");
 
 const STATE_LABEL = {
   idle: "Ready",
@@ -21,6 +23,15 @@ export default function Home() {
   const snap = useSyncExternalStore(client.subscribe, client.getSnapshot, client.getSnapshot);
   const [text, setText] = useState("");
   const [micError, setMicError] = useState<string>();
+  const [now, setNow] = useState(() => Date.now());
+
+  // Tick while a follow-up window is open so the "awake" indicator expires on time.
+  useEffect(() => {
+    if (!snap.wake.enabled) return;
+    const id = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(id);
+  }, [snap.wake.enabled]);
+  const awake = snap.wake.enabled && now < snap.wake.awakeUntil;
 
   useEffect(() => {
     client.connect();
@@ -77,11 +88,16 @@ export default function Home() {
         <div className="flex min-h-0 flex-col gap-4">
           <LatencyPanel metrics={snap.metrics} endSilenceMs={snap.endSilenceMs} />
           <ToolLog tools={snap.tools} />
+          <MemoryPanel apiUrl={API_URL} version={snap.memoryVersion} />
         </div>
 
         <div className="flex flex-col items-center justify-center gap-6">
           <Orb state={snap.state} getLevel={getLevel} />
-          <div className="text-sm tracking-[0.25em] text-slate-300 uppercase">{STATE_LABEL[snap.state]}</div>
+          <div className="text-sm tracking-[0.25em] text-slate-300 uppercase">
+            {snap.wake.enabled && snap.state === "idle" && !awake
+              ? `Say “Hey ${name}”`
+              : STATE_LABEL[snap.state]}
+          </div>
           <div className="flex items-center gap-3">
             <button
               onClick={toggleMic}
@@ -101,6 +117,16 @@ export default function Home() {
               New chat
             </button>
           </div>
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-400">
+            <input
+              type="checkbox"
+              checked={snap.wake.enabled}
+              onChange={(e) => client.setWakeWord(e.target.checked)}
+              className="accent-cyan-400"
+            />
+            Wake word (“Hey {name}”)
+            {awake && <span className="rounded bg-emerald-500/15 px-1.5 text-[10px] text-emerald-300">awake</span>}
+          </label>
           <label className="flex items-center gap-2 text-[11px] text-slate-500">
             End-of-speech wait
             <input

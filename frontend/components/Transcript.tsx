@@ -20,9 +20,15 @@ export function Transcript({ messages, name }: { messages: ChatMessage[]; name: 
         )}
         {messages.map((m) =>
           m.role === "system" ? (
-            <div key={m.id} className="text-center text-xs text-amber-300">
-              {m.text}
-            </div>
+            m.muted ? (
+              <div key={m.id} className="text-center text-[11px] text-slate-600" title="No wake word: ignored">
+                (ignored) {m.text}
+              </div>
+            ) : (
+              <div key={m.id} className="text-center text-xs text-amber-300">
+                {m.text}
+              </div>
+            )
           ) : (
             <div key={m.id} className={m.role === "user" ? "flex justify-end" : "flex justify-start"}>
               <div
@@ -34,6 +40,19 @@ export function Transcript({ messages, name }: { messages: ChatMessage[]; name: 
               >
                 {m.role === "assistant" && (
                   <div className="mb-0.5 text-[10px] uppercase tracking-widest text-violet-300">{name}</div>
+                )}
+                {m.recall && m.recall.length > 0 && (
+                  <div className="mb-1 flex flex-wrap gap-1">
+                    {m.recall.map((r) => (
+                      <span
+                        key={r.id}
+                        className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-200"
+                        title={`similarity ${r.similarity}`}
+                      >
+                        {r.kind === "memory" ? "🧠 memory" : `📄 ${r.source}`}
+                      </span>
+                    ))}
+                  </div>
                 )}
                 {m.text || <span className="animate-pulse text-slate-500">…</span>}
                 {m.interrupted && <span className="ml-1 text-[10px] text-rose-300">(interrupted)</span>}

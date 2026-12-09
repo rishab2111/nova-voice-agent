@@ -1,7 +1,6 @@
-"""Built-in local tools: system control, apps, timers, notes."""
+"""Built-in local tools: system control, apps, media, timers."""
 
 import asyncio
-import json
 import os
 import platform
 import re
@@ -159,29 +158,3 @@ async def set_timer(args: TimerArgs, ctx: ToolContext) -> str:
     task.add_done_callback(ctx.background.discard)
     due = datetime.now().timestamp() + args.seconds
     return f"Timer '{args.label}' set, due at {datetime.fromtimestamp(due).strftime('%I:%M:%S %p')}"
-
-
-# ---------------------------------------------------------------- notes (long-term memory, v1)
-class NoteArgs(BaseModel):
-    text: str = Field(description="The note or fact to remember.")
-
-
-def _notes_path(ctx: ToolContext):
-    ctx.data_dir.mkdir(parents=True, exist_ok=True)
-    return ctx.data_dir / "notes.json"
-
-
-@registry.tool("save_note", "Remember a note or fact about the user for later conversations.", NoteArgs)
-async def save_note(args: NoteArgs, ctx: ToolContext) -> str:
-    path = _notes_path(ctx)
-    notes = json.loads(path.read_text("utf-8")) if path.exists() else []
-    notes.append({"text": args.text, "created": datetime.now().isoformat(timespec="seconds")})
-    path.write_text(json.dumps(notes, indent=2), "utf-8")
-    return f"Saved. {len(notes)} notes stored."
-
-
-@registry.tool("list_notes", "Recall all notes and facts saved earlier.", NoArgs)
-async def list_notes(_: NoArgs, ctx: ToolContext) -> list | str:
-    path = _notes_path(ctx)
-    notes = json.loads(path.read_text("utf-8")) if path.exists() else []
-    return notes or "No notes saved yet."

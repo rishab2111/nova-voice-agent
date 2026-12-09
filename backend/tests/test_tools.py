@@ -1,5 +1,4 @@
 import asyncio
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -39,12 +38,6 @@ async def test_invalid_input_is_reported_not_raised(ctx):
 async def test_unknown_tool(ctx):
     _, is_error = await registry.run("format_disk", {}, ctx)
     assert is_error
-
-
-async def test_notes_roundtrip(ctx):
-    await registry.run("save_note", {"text": "Favourite colour is teal"}, ctx)
-    text, is_error = await registry.run("list_notes", {}, ctx)
-    assert not is_error and json.loads(text)[0]["text"] == "Favourite colour is teal"
 
 
 async def test_timer_fires_notification(ctx):

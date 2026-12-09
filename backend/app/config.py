@@ -38,6 +38,20 @@ class Settings(BaseSettings):
     tts_voice: str = "en-US-AvaMultilingualNeural"  # edge-tts voice
     tts_rate: str = "+8%"
 
+    # --- Memory / RAG ---
+    memory_enabled: bool = True
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    # Auto-recall: memories/doc chunks at least this similar are attached to each message
+    recall_min_similarity: float = 0.62
+    recall_max_items: int = 4
+    max_upload_mb: int = 15
+
+    # --- Wake word ---
+    # Extra spellings Whisper produces for the assistant's name
+    wake_aliases: list[str] = ["noah", "nava", "nover", "know va", "no va", "innova"]
+    # After a reply, keep listening this long without needing the wake word
+    followup_seconds: float = 8.0
+
     # --- Server ---
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
     data_dir: str = "data"

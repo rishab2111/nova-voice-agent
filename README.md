@@ -7,13 +7,16 @@ The architecture is built around one number: **time from when you stop talking t
 ```
  Browser (Next.js)                         Backend (FastAPI, asyncio)
 ┌──────────────────────────┐   WebSocket  ┌────────────────────────────────────────────────────┐
-│ Mic → AudioWorklet 16kHz │──PCM frames─▶│ buffer ─▶ faster-whisper (int8) ──text──┐          │
-│ Adaptive VAD + barge-in  │──control────▶│                                        ▼          │
-│                          │              │        Claude agent loop (streaming, tool use)      │
-│ Gapless clip scheduler   │◀──audio──────│  tokens ─▶ sentence chunker ─▶ Kokoro TTS (ONNX)    │
-│ Orb · transcript · HUD   │◀──events─────│  tools: apps · web · media · timers · notes · search│
-└──────────────────────────┘              │  Prometheus /metrics · per-turn latency breakdown  │
-                                          └────────────────────────────────────────────────────┘
+│ Mic → AudioWorklet 16kHz │──PCM frames─▶│ buffer ─▶ faster-whisper (int8) ─▶ wake gate        │
+│ Adaptive VAD + barge-in  │──control────▶│                                        ▼            │
+│                          │              │  hybrid RAG recall (bge-small + BM25, ~10 ms)        │
+│                          │              │                                        ▼            │
+│                          │              │        Claude agent loop (streaming, tool use)       │
+│ Gapless clip scheduler   │◀──audio──────│  tokens ─▶ sentence chunker ─▶ Kokoro TTS (ONNX)     │
+│ Orb · transcript · HUD   │◀──events─────│  tools: apps · web · media · timers · memory · search│
+│ Memory panel (upload)    │──REST───────▶│  /api/documents · /api/memories (SQLite + FTS5)      │
+└──────────────────────────┘              │  Prometheus /metrics · per-turn latency breakdown    │
+                                          └──────────────────────────────────────────────────────┘
 ```
 
 ## Why it's fast
@@ -39,7 +42,29 @@ The architecture is built around one number: **time from when you stop talking t
 | Sentence → audio (Kokoro int8) | **631 ms** | 714 ms |
 | Sentence → audio (edge-tts, cloud), for comparison | 1790 ms | 4572 ms |
 
-Speech recognition was 100% accurate on the benchmark phrases. End-to-end "you stop → NOVA speaks" is shown live in the UI's latency panel (p50/p90, split into STT / LLM first token / TTS) and exported as Prometheus histograms at `/metrics`.
+Speech recognition was 100% accurate on the benchmark phrases. End-to-end "you stop → NOVA speaks" is shown live in the UI's latency panel (p50/p90, split into STT / memory recall / LLM first token / TTS) and exported as Prometheus histograms at `/metrics`.
+
+## Long-term memory (RAG)
+
+NOVA remembers facts you tell it and answers from documents you upload (PDF, Markdown, text, HTML, CSV).
+
+- **Hybrid retrieval**: dense vectors (`BAAI/bge-small-en-v1.5` on ONNX Runtime via fastembed, no PyTorch) plus **SQLite FTS5 / BM25**, merged with **Reciprocal Rank Fusion**. Vectors catch meaning ("who's on the database?"); BM25 catches exact tokens such as invoice numbers and names.
+- **Automatic recall**: every user turn is matched against memory *before* the LLM call, and the best matches are attached to the message. This takes **8–11 ms end to end** (query embedding ~5 ms). A keyword match lets a slightly weaker semantic match through, while unrelated questions ("what's the weather?") recall nothing.
+- **Agent tools**: `remember` (de-duplicates near-identical facts), `search_memory` (memories, documents or both) and `forget_memory`.
+- **Storage**: a single SQLite file, with the vector matrix rebuilt in memory at startup. No external database to run.
+- **UI**: drag-and-drop upload, document and fact lists with delete, and "🧠 memory" / "📄 file.pdf" chips on replies that used recall.
+
+## Wake word ("Hey Nova")
+
+Turn on **Wake word** and NOVA only acts on speech that starts with its name: *"Hey Nova, …"*, *"Nova …"*, *"Okay Nova …"*. A bare *"Hey Nova"* gets an instant *"Yes?"* without an LLM call. After each reply there's an **8-second follow-up window** where you can keep talking without the name, and interrupting NOVA also counts as being in the conversation.
+
+Rather than running a second always-on keyword model, the gate reuses the Whisper pass that already runs for every utterance, so it **adds no latency** and works for **any custom name** without training. Whisper's `hotwords` biasing keeps it reliable:
+
+| Test (5 synthetic voices: US, UK, Indian English) | Result |
+|---|---|
+| Wake phrase detected ("Hey Nova", "Nova", "Hey Nova, open YouTube", "Okay Nova, …") | **20 / 20** |
+| False triggers on similar phrases ("Hey, no problem", "Okay, no way", "Hey, over here", …) | **0 / 18** |
+| …on the near-homophone "Hey Noah" | 2 / 2 (expected; rename the assistant if that's a real person in your home) |
 
 ## Features
 
@@ -48,7 +73,9 @@ Speech recognition was 100% accurate on the benchmark phrases. End-to-end "you s
 - 🧠 **Claude agent** with parallel tool calls, server-side **web search**, refusal fallbacks and prompt caching
 - 🛠 **Typed tool registry**: Pydantic models become strict JSON schemas, and every model-supplied input is validated before it runs
 - 💻 **PC control**: open apps and websites, media/volume keys, system status (CPU, RAM, battery)
-- ⏰ **Timers** that announce themselves out loud; 📝 **notes** for long-term memory
+- 🗣 **Wake word** ("Hey Nova") with a follow-up window and instant acknowledgement
+- 📚 **Long-term memory + chat with your documents** (hybrid RAG, automatic recall)
+- ⏰ **Timers** that announce themselves out loud
 - 📊 **Observability**: per-turn latency breakdown in the UI, Prometheus metrics, structured logs
 - 🧪 **Tests**: chunker, tool validation and safety, history repair after interruption, and a full WebSocket pipeline test with fakes
 - 🐳 **Docker Compose** + **GitHub Actions CI** (lint, format, tests, type-check, build)
@@ -65,7 +92,7 @@ copy .env.example .env          # then set ANTHROPIC_API_KEY (or run `ant auth l
 cd backend
 py -m venv .venv
 .venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m scripts.download_models      # Kokoro voice (~120 MB)
+.venv\Scripts\python -m scripts.download_models      # Kokoro voice (~120 MB); the embedding model downloads on first start
 .venv\Scripts\python -m uvicorn app.main:app --port 8000
 
 # 3. Frontend (new terminal)
@@ -74,7 +101,7 @@ npm install
 npm run dev                     # open http://localhost:3000, click the mic and talk
 ```
 
-Try: *"Open YouTube"* · *"Set a one minute timer for tea"* · *"How's my battery?"* · *"What's the latest news on AI?"* · *"Remember that my exam is on Friday"* · *"Turn the volume down"*.
+Try: *"Open YouTube"* · *"Set a one minute timer for tea"* · *"How's my battery?"* · *"What's the latest news on AI?"* · *"Remember that my exam is on Friday"* · *"Turn the volume down"*. Upload a PDF in the Memory panel, then ask *"what does my resume say about my internship?"*
 
 **Useful scripts** (from `backend/`):
 
@@ -97,8 +124,9 @@ backend/
     session.py         Per-connection pipeline: STT → agent → chunker → TTS, barge-in
     agent/agent.py     Streaming Claude tool-use loop (async generator of events)
     agent/prompts.py   Voice-first system prompt (byte-stable for caching)
-    agent/tools/       Typed tool registry + built-in tools
-    voice/             stt.py (faster-whisper) · tts.py (Kokoro / edge) · chunker.py
+    agent/tools/       Typed tool registry, built-in tools, memory tools
+    memory/            embeddings.py (bge-small / hashing) · store.py (hybrid RAG) · ingest.py (PDF, chunking)
+    voice/             stt.py (faster-whisper) · tts.py (Kokoro / edge) · chunker.py · wake.py
     metrics.py         Turn timers + Prometheus histograms
   tests/               pytest suite
   scripts/             bench_voice · e2e_probe · download_models
@@ -107,21 +135,31 @@ frontend/
   lib/voice-client.ts  WebSocket, mic capture, VAD, gapless playback, barge-in
   lib/vad.ts           Adaptive energy VAD
   public/mic-processor.js  AudioWorklet (16 kHz PCM frames + RMS)
-  components/          Orb (canvas, audio-reactive) · Transcript · ToolLog · LatencyPanel
+  components/          Orb (canvas, audio-reactive) · Transcript · ToolLog · LatencyPanel · MemoryPanel
 ```
+
+## REST API
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | STT/TTS/LLM/memory status |
+| `GET /metrics` | Prometheus metrics |
+| `GET /api/tools` | Registered agent tools |
+| `GET/POST /api/documents`, `DELETE /api/documents/{name}` | List, upload (multipart) and delete documents |
+| `GET /api/memories`, `DELETE /api/memories/{id}` | List and delete saved facts |
 
 ## WebSocket protocol
 
 | Direction | Message |
 |---|---|
-| client → server | binary PCM16 frames (16 kHz mono, 20 ms) · `speech_start` · `speech_end` · `text` · `interrupt` · `reset` |
-| server → client | `ready` · `state` · `transcript` · `assistant_delta` · `audio` (seq-ordered clips) · `tool` (start/end) · `turn_end` (latency metrics) · `interrupted` · `notification` · `error` |
+| client → server | binary PCM16 frames (16 kHz mono, 20 ms) · `speech_start` · `speech_end` · `text` · `interrupt` · `reset` · `config` (wake word) · `playback_done` |
+| server → client | `ready` · `state` · `transcript` · `assistant_delta` · `audio` (seq-ordered clips) · `tool` (start/end) · `turn_end` (latency metrics) · `interrupted` · `notification` · `error` · `recall` · `wake` · `ignored` |
 
 ## Roadmap
 
-- [ ] Wake word ("Hey Nova") with openWakeWord
+- [x] Wake word ("Hey Nova") with follow-up window (Phase 2)
 - [ ] Streaming STT partials, to start the LLM speculatively before you finish
-- [ ] RAG memory: pgvector, chat with your documents
+- [x] Long-term memory + chat with your documents, hybrid RAG (Phase 2)
 - [ ] MCP client, to plug in Gmail, Calendar, GitHub and Spotify as MCP servers
 - [ ] Vision: "what's on my screen?" via screenshots
 - [ ] Multi-agent routing (research / coding / system agents)

@@ -10,11 +10,20 @@ import { DEFAULT_VAD, Vad } from "./vad";
 export type AssistantState = "idle" | "listening" | "thinking" | "speaking";
 export type Connection = "connecting" | "open" | "closed";
 
+export interface RecallItem {
+  id: number;
+  kind: "memory" | "doc";
+  source: string;
+  similarity: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
   interrupted?: boolean;
+  muted?: boolean;
+  recall?: RecallItem[];
 }
 
 export interface ToolEvent {
@@ -44,6 +53,8 @@ export interface Snapshot {
   error?: string;
   info?: { assistant: string; model: string; stt_model: string; voice: string };
   endSilenceMs: number;
+  wake: { enabled: boolean; awakeUntil: number };
+  memoryVersion: number; // bumps when memories/documents may have changed
 }
 
 const PREROLL_FRAMES = 15; // 300 ms of audio before VAD fired, so first syllables aren't clipped
@@ -59,6 +70,8 @@ export class VoiceClient {
     tools: [],
     metrics: [],
     endSilenceMs: DEFAULT_VAD.endSilenceMs,
+    wake: { enabled: false, awakeUntil: 0 },
+    memoryVersion: 0,
   };
 
   // capture
@@ -100,7 +113,10 @@ export class VoiceClient {
     this.set({ connection: "connecting" });
     const ws = new WebSocket(this.url);
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => this.set({ connection: "open", error: undefined });
+    ws.onopen = () => {
+      this.set({ connection: "open", error: undefined });
+      if (this.snap.wake.enabled) this.sendJson({ type: "config", wake_word: true });
+    };
     ws.onclose = () => {
       this.set({ connection: "closed", state: "idle" });
       if (!this.closedByUser) this.reconnectTimer = setTimeout(() => this.connect(), 1500);
@@ -186,6 +202,15 @@ export class VoiceClient {
     this.sendJson({ type: "text", text });
   }
 
+  setWakeWord(enabled: boolean) {
+    this.set({ wake: { ...this.snap.wake, enabled } });
+    this.sendJson({ type: "config", wake_word: enabled });
+  }
+
+  bumpMemory() {
+    this.set({ memoryVersion: this.snap.memoryVersion + 1 });
+  }
+
   interrupt() {
     this.stopPlayback();
     this.sendJson({ type: "interrupt" });
@@ -257,7 +282,10 @@ export class VoiceClient {
       this.sources.push(src);
       src.onended = () => {
         this.sources = this.sources.filter((s) => s !== src);
-        if (this.sources.length === 0 && this.snap.state === "speaking") this.set({ state: "idle" });
+        if (this.sources.length === 0) {
+          this.sendJson({ type: "playback_done" });
+          if (this.snap.state === "speaking") this.set({ state: "idle" });
+        }
       };
       if (!isTimer && this.firstAudioTurn !== turnId && this.speechEndAt !== undefined) {
         this.firstAudioTurn = turnId;
@@ -287,6 +315,26 @@ export class VoiceClient {
             { id: `u-${m.turn_id}`, role: "user", text: m.text },
             { id: `a-${m.turn_id}`, role: "assistant", text: "" },
           ],
+        });
+        break;
+      case "recall":
+        // Arrives after the transcript: attach to the newest assistant message.
+        this.set({
+          messages: this.snap.messages.map((msg, i, all) =>
+            i === all.length - 1 && msg.role === "assistant" ? { ...msg, recall: m.items } : msg,
+          ),
+        });
+        break;
+      case "wake":
+        this.set({ wake: { enabled: m.enabled, awakeUntil: Date.now() + (m.awake_ms ?? 0) } });
+        break;
+      case "ignored":
+        this.set({
+          state: "idle",
+          messages: [
+            ...this.snap.messages,
+            { id: `i-${Date.now()}`, role: "system" as const, text: m.text, muted: true },
+          ].slice(-200),
         });
         break;
       case "assistant_delta":
@@ -319,6 +367,7 @@ export class VoiceClient {
         break;
       case "turn_end":
         this.updateMetrics(m.turn_id, { server: m.metrics });
+        if (this.snap.tools.some((t) => ["remember", "forget_memory"].includes(t.name))) this.bumpMemory();
         if (!this.isPlaying() && this.snap.state !== "listening") this.set({ state: "idle" });
         break;
       case "notification":
