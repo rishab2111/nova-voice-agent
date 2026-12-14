@@ -28,6 +28,7 @@ class ToolContext:
     background: set = field(default_factory=set)  # strong refs to background tasks
     memory: Any = None  # app.memory.MemoryStore, when enabled
     approvals: Any = None  # app.integrations.Approvals: spoken yes before risky actions
+    tasks: Any = None  # app.agent.background.TaskManager: background sub-agents
 
 
 @dataclass

@@ -57,6 +57,14 @@ class Settings(BaseSettings):
     partial_interval_ms: int = 600  # min new audio between partial transcripts
     speculative: bool = True  # on a pause, transcribe + start Claude before the endpoint fires
 
+    # --- Specialists / background agents ---
+    routing: bool = True  # pick a specialist per turn with the local semantic router
+    background_agents: bool = True  # allow delegate_task
+    background_effort: str = "high"  # sub-agents can afford to think; the voice loop can't
+    background_max_tokens: int = 16000
+    background_timeout_s: float = 300
+    background_max_running: int = 3
+
     # --- Vision ---
     vision_enabled: bool = True  # allow the look_at_screen tool
     # Long edge sent to Claude. Up to 2576 is accepted; cost and latency scale with pixel area

@@ -24,6 +24,21 @@ export interface ChatMessage {
   interrupted?: boolean;
   muted?: boolean;
   recall?: RecallItem[];
+  agent?: { name: string; label: string; icon: string; confidence: number; ms: number };
+}
+
+export interface BackgroundTask {
+  id: string;
+  agent: "research" | "coding";
+  task: string;
+  status: "running" | "done" | "error" | "cancelled";
+  seconds: number;
+  summary: string | null;
+  report: string | null;
+  error: string | null;
+  searches: number;
+  fetches: number;
+  tokens: number;
 }
 
 export interface ToolEvent {
@@ -57,6 +72,7 @@ export interface Snapshot {
   wake: { enabled: boolean; awakeUntil: number };
   memoryVersion: number; // bumps when memories/documents may have changed
   partial?: string; // live caption of what the user is saying right now
+  tasks: BackgroundTask[]; // background sub-agents, newest first
 }
 
 const PREROLL_FRAMES = 15; // 300 ms of audio before VAD fired, so first syllables aren't clipped
@@ -74,6 +90,7 @@ export class VoiceClient {
     endSilenceMs: DEFAULT_VAD.endSilenceMs,
     wake: { enabled: false, awakeUntil: 0 },
     memoryVersion: 0,
+    tasks: [],
   };
 
   // capture
@@ -324,6 +341,25 @@ export class VoiceClient {
           ],
         });
         break;
+      case "route":
+        this.set({
+          messages: this.snap.messages.map((msg) =>
+            msg.id === `a-${m.turn_id}`
+              ? { ...msg, agent: { name: m.agent, label: m.label, icon: m.icon, confidence: m.confidence, ms: m.ms } }
+              : msg,
+          ),
+        });
+        break;
+      case "task_update": {
+        const t = m.task as BackgroundTask;
+        const finished = t.status === "done" && this.snap.tasks.find((x) => x.id === t.id)?.status !== "done";
+        this.set({
+          tasks: [t, ...this.snap.tasks.filter((x) => x.id !== t.id)].slice(0, 20),
+          // A finished report is indexed into memory: refresh the Memory panel.
+          memoryVersion: finished ? this.snap.memoryVersion + 1 : this.snap.memoryVersion,
+        });
+        break;
+      }
       case "recall":
         // Arrives after the transcript: attach to the newest assistant message.
         this.set({

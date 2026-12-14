@@ -33,6 +33,8 @@ from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 
 from app.agent.agent import Agent, TextDelta, ToolEnd, ToolStart, TurnDone
+from app.agent.router import Route
+from app.agent.specialists import SPECIALISTS
 from app.agent.tools import ToolContext
 from app.config import Settings
 from app.integrations import Approvals
@@ -40,6 +42,8 @@ from app.metrics import (
     FIRST_AUDIO_SECONDS,
     LLM_TTFT_SECONDS,
     PARTIALS,
+    ROUTER_SECONDS,
+    ROUTES,
     SPECULATION,
     STT_SECONDS,
     TTS_FIRST_SECONDS,
@@ -70,6 +74,7 @@ class Speculation:
     text: str | None = None  # the command the LLM is answering (None: no LLM speculation)
     memory_context: str | None = None
     recall_items: list[dict[str, Any]] = field(default_factory=list)
+    route: Route | None = None
     history: list[dict[str, Any]] | None = None
     queue: asyncio.Queue | None = None
     runner: asyncio.Task | None = None
@@ -98,8 +103,12 @@ class VoiceSession:
         stt: WhisperSTT,
         tts: TTS,
         memory: Any = None,
+        router: Any = None,  # app.agent.router.Router
+        tasks: Any = None,  # app.agent.background.TaskManager
     ):
         self.ws = ws
+        self.router = router
+        self.tasks = tasks
         self.s = settings
         self.agent = agent
         self.stt = stt
@@ -116,6 +125,7 @@ class VoiceSession:
             notify=self._on_tool_notify,
             memory=memory,
             approvals=Approvals(),
+            tasks=tasks,
         )
         self.wake = WakeGate(settings.assistant_name, settings.wake_aliases)
         self.wake_mode = False
@@ -141,6 +151,10 @@ class VoiceSession:
                 "sample_rate": SAMPLE_RATE,
             }
         )
+        if self.tasks is not None:
+            for task in reversed(self.tasks.list()[:20]):  # catch a reconnecting client up, oldest first
+                await self.send({"type": "task_update", "task": task})
+            self.tasks.subscribe(self._on_task_event)
         try:
             while True:
                 msg = await self.ws.receive()
@@ -154,6 +168,8 @@ class VoiceSession:
         except WebSocketDisconnect:
             pass
         finally:
+            if self.tasks is not None:
+                self.tasks.unsubscribe(self._on_task_event)
             await self._drop_spec("cancelled")
             self._stop_partials()
             await self._cancel_turn()
@@ -267,6 +283,7 @@ class VoiceSession:
                 text = self.wake.strip(text) or ""  # not for us / bare wake word: decided at commit
             if not text:
                 return
+            spec.route = self._route(text)
             spec.memory_context, spec.recall_items = await self._lookup(text)
             spec.text = text
             spec.history = list(self.history)  # append-only: the copy diverges only by new turns
@@ -274,7 +291,12 @@ class VoiceSession:
         finally:
             spec.decided.set()
         run = self.agent.run_turn(
-            spec.history, text, self.ctx, memory_context=spec.memory_context, tool_gate=spec.gate
+            spec.history,
+            text,
+            self.ctx,
+            memory_context=spec.memory_context,
+            tool_gate=spec.gate,
+            **self._note(spec.route),
         )
         try:
             async with contextlib.aclosing(run) as events:
@@ -366,14 +388,19 @@ class VoiceSession:
             assert use.queue is not None and use.history is not None
             timer.mark("recall")
             timer.marks["speculative"] = 1.0
+            await self._send_route(turn_id, use.route, timer)
             if use.recall_items:
                 await self.send({"type": "recall", "items": use.recall_items})
             self.history = use.history  # adopt the speculative branch
             use.gate.set()  # committed: tools may now run
             source: AsyncIterator[Any] = _drain(use.queue)
         else:
+            route = self._route(text)
+            await self._send_route(turn_id, route, timer)
             memory_context = await self._recall(text, timer)
-            source = self.agent.run_turn(self.history, text, self.ctx, memory_context=memory_context)
+            source = self.agent.run_turn(
+                self.history, text, self.ctx, memory_context=memory_context, **self._note(route)
+            )
         try:
             async with contextlib.aclosing(source) as events:
                 async for ev in events:
@@ -509,22 +536,72 @@ class VoiceSession:
             lines.append(f"- [{label}] {h.text[:700]}")
         return "\n".join(lines), items
 
-    # ------------------------------------------------------------------ tool callbacks
+    # ------------------------------------------------------------------ specialists
+    def _route(self, text: str) -> Route | None:
+        if self.router is None or not self.s.routing:
+            return None
+        route = self.router.route(text)
+        ROUTER_SECONDS.observe(route.ms / 1000)
+        ROUTES.labels(route.agent, route.method).inc()
+        return route
+
+    @staticmethod
+    def _note(route: Route | None) -> dict[str, Any]:
+        return {"agent_note": SPECIALISTS[route.agent].instructions} if route else {}
+
+    async def _send_route(self, turn_id: str, route: Route | None, timer: TurnTimer) -> None:
+        if route is None:
+            return
+        timer.marks["route_ms"] = route.ms
+        spec = SPECIALISTS[route.agent]
+        await self.send(
+            {
+                "type": "route",
+                "turn_id": turn_id,
+                "agent": route.agent,
+                "label": spec.label,
+                "icon": spec.icon,
+                "confidence": route.confidence,
+                "method": route.method,
+                "ms": route.ms,
+            }
+        )
+
+    # ------------------------------------------------------------------ notifications
+    async def _announce(self, sentence: str, kind: str) -> None:
+        await self.send({"type": "notification", "text": sentence})
+        mp3 = await self.tts.synthesize(sentence)
+        await self.send(
+            {
+                "type": "audio",
+                "turn_id": f"{kind}-{uuid.uuid4().hex[:6]}",
+                "seq": 0,
+                "text": sentence,
+                "data": base64.b64encode(mp3).decode(),
+            }
+        )
+
     async def _on_tool_notify(self, event: dict[str, Any]) -> None:
         if event.get("type") == "timer_done":
             label = event.get("label", "your")
-            sentence = f"Heads up: your {label} timer is done."
-            await self.send({"type": "notification", "text": sentence})
-            mp3 = await self.tts.synthesize(sentence)
-            await self.send(
-                {
-                    "type": "audio",
-                    "turn_id": f"timer-{uuid.uuid4().hex[:6]}",
-                    "seq": 0,
-                    "text": sentence,
-                    "data": base64.b64encode(mp3).decode(),
-                }
-            )
+            await self._announce(f"Heads up: your {label} timer is done.", "timer")
+
+    async def _on_task_event(self, event: dict[str, Any]) -> None:
+        await self.send(event)
+        task = event["task"]
+        if task["status"] not in ("done", "error"):
+            return
+        # Don't talk over the user or over a reply in progress: wait (up to a minute) for a quiet moment.
+        for _ in range(200):
+            if (self.turn_task is None or self.turn_task.done()) and not self.audio:
+                break
+            await asyncio.sleep(0.3)
+        what = "research" if task["agent"] == "research" else "coding task"
+        if task["status"] == "done":
+            sentence = f"Your {what} is ready. {task['summary'] or ''}".strip()
+        else:
+            sentence = f"Sorry, your background {what} failed."
+        await self._announce(sentence, "task")
 
 
 def _friendly_error(e: Exception) -> str:

@@ -47,7 +47,17 @@ export function Transcript({
                 }
               >
                 {m.role === "assistant" && (
-                  <div className="mb-0.5 text-[10px] uppercase tracking-widest text-violet-300">{name}</div>
+                  <div className="mb-0.5 flex items-center gap-2 text-[10px] uppercase tracking-widest text-violet-300">
+                    {name}
+                    {m.agent && (
+                      <span
+                        className="rounded bg-slate-700/60 px-1.5 normal-case tracking-normal text-slate-300"
+                        title={`Routed in ${m.agent.ms} ms (score ${m.agent.confidence})`}
+                      >
+                        {m.agent.icon} {m.agent.label}
+                      </span>
+                    )}
+                  </div>
                 )}
                 {m.recall && m.recall.length > 0 && (
                   <div className="mb-1 flex flex-wrap gap-1">

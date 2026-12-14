@@ -19,6 +19,8 @@ if os.environ.get("ANTHROPIC_API_KEY") == "":
     del os.environ["ANTHROPIC_API_KEY"]  # empty key in .env must not shadow an `ant auth login` profile
 
 from app.agent.agent import Agent  # noqa: E402
+from app.agent.background import TaskManager, run_subagent  # noqa: E402
+from app.agent.router import Router  # noqa: E402
 from app.agent.tools import registry  # noqa: E402
 from app.config import Settings, get_settings  # noqa: E402
 from app.integrations import MCPManager  # noqa: E402
@@ -72,13 +74,27 @@ async def lifespan(app: FastAPI):
         warm_llm(),
     )
     app.state.tts, app.state.memory = tts, memory
+    # The router reuses the memory embedder (bge-small); without it, keyword cues only.
+    app.state.router = Router(memory.embedder if memory is not None else None) if settings.routing else None
+    app.state.tasks = (
+        TaskManager(
+            lambda agent, task, image, progress: run_subagent(client, settings, agent, task, image, progress),
+            memory=memory,
+            max_running=settings.background_max_running,
+            timeout_s=settings.background_timeout_s,
+        )
+        if settings.background_agents
+        else None
+    )
     log.info("NOVA ready - tools: %s", ", ".join(registry.names()))
     yield
+    if app.state.tasks is not None:
+        await app.state.tasks.shutdown()
     await mcp.stop()
     await client.close()
 
 
-app = FastAPI(title="NOVA", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="NOVA", version="0.6.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"]
 )
@@ -106,6 +122,28 @@ async def metrics() -> Response:
 async def tools() -> list[dict]:
     schemas = registry.schemas() + app.state.mcp.schemas()
     return [{"name": t["name"], "description": t["description"]} for t in schemas]
+
+
+# ---------------------------------------------------------------- background agents
+@app.get("/api/tasks")
+async def list_tasks() -> list[dict]:
+    return app.state.tasks.list() if app.state.tasks else []
+
+
+@app.delete("/api/tasks/{task_id}")
+async def cancel_task(task_id: str) -> dict:
+    if not app.state.tasks or not await app.state.tasks.cancel(task_id):
+        raise HTTPException(404, f"No running task {task_id}")
+    return {"cancelled": task_id}
+
+
+@app.get("/api/route")
+async def route(text: str) -> dict:
+    """Debug: which specialist would answer this?"""
+    if app.state.router is None:
+        raise HTTPException(503, "Routing is disabled")
+    r = app.state.router.route(text)
+    return {"agent": r.agent, "confidence": r.confidence, "method": r.method, "ms": r.ms, "scores": r.scores}
 
 
 # ---------------------------------------------------------------- MCP integrations
@@ -175,5 +213,14 @@ async def delete_document(name: str) -> dict:
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket) -> None:
     await ws.accept()
-    session = VoiceSession(ws, settings, app.state.agent, app.state.stt, app.state.tts, app.state.memory)
+    session = VoiceSession(
+        ws,
+        settings,
+        app.state.agent,
+        app.state.stt,
+        app.state.tts,
+        app.state.memory,
+        router=app.state.router,
+        tasks=app.state.tasks,
+    )
     await session.run()

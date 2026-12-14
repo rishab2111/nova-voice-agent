@@ -33,9 +33,11 @@ class FakeAgent:
     def __init__(self):
         self.calls: list[tuple[str, str | None]] = []
         self.tool_gate_open: list[bool] = []  # was the gate open when the tool would run?
+        self.notes: list[str | None] = []
 
-    async def run_turn(self, history, text, ctx, memory_context=None, tool_gate=None):
+    async def run_turn(self, history, text, ctx, memory_context=None, tool_gate=None, agent_note=None):
         self.calls.append((text, memory_context))
+        self.notes.append(agent_note)
         history.append({"role": "user", "content": text})
         yield TextDelta("Let me check, one moment. ")
         if tool_gate is not None:
@@ -50,20 +52,20 @@ class FakeAgent:
 
 
 class SlowAgent:
-    async def run_turn(self, history, text, ctx, memory_context=None, tool_gate=None):
+    async def run_turn(self, history, text, ctx, memory_context=None, tool_gate=None, agent_note=None):
         yield TextDelta("This is a long answer that keeps going, ")
         await asyncio.sleep(10)
         yield TextDelta("never reached.")
 
 
-def make_client(agent, memory=None) -> TestClient:
+def make_client(agent, memory=None, router=None, tasks=None) -> TestClient:
     app = FastAPI()
 
     @app.websocket("/ws")
     async def ws(websocket: WebSocket):
         await websocket.accept()
         settings = Settings(data_dir=".", followup_seconds=8)
-        await VoiceSession(websocket, settings, agent, FakeSTT(), FakeTTS(), memory).run()
+        await VoiceSession(websocket, settings, agent, FakeSTT(), FakeTTS(), memory, router, tasks).run()
 
     return TestClient(app)
 
@@ -224,3 +226,46 @@ def test_live_partial_transcripts_while_speaking():
         assert partial["text"] == "remind me to call mom"
         ws.send_text(json.dumps({"type": "speech_end"}))
         collect_until(ws, "turn_end")
+
+
+# ---------------------------------------------------------------- Phase 6: specialists + background agents
+def test_router_picks_a_specialist_for_each_turn():
+    from app.agent.router import Router
+    from app.agent.specialists import SPECIALISTS
+
+    agent = FakeAgent()
+    with make_client(agent, router=Router(None)).websocket_connect("/ws") as ws:
+        ws.receive_text()
+        say(ws, "open youtube please")
+        msgs = collect_until(ws, "turn_end")
+    route = next(m for m in msgs if m["type"] == "route")
+    assert (route["agent"], route["label"]) == ("system", "System")
+    assert agent.notes == [SPECIALISTS["system"].instructions]
+    assert "route_ms" in msgs[-1]["metrics"]
+
+
+class DelegatingAgent:
+    async def run_turn(self, history, text, ctx, memory_context=None, tool_gate=None, agent_note=None):
+        ctx.tasks.start("research", text)
+        yield TextDelta("On it, I'll report back.")
+        yield TurnDone("end_turn")
+
+
+def test_background_task_result_is_announced():
+    from app.agent.background import SubResult, TaskManager
+
+    async def runner(agent, task, image, progress):
+        progress("search")
+        await asyncio.sleep(0.05)
+        return SubResult("Laptop A wins on battery life.", "# Report")
+
+    tasks = TaskManager(runner)
+    with make_client(DelegatingAgent(), tasks=tasks).websocket_connect("/ws") as ws:
+        ws.receive_text()
+        ws.send_text(json.dumps({"type": "text", "text": "research student laptops"}))
+        msgs = collect_until(ws, "notification")
+        audio = json.loads(ws.receive_text())
+    updates = [m["task"]["status"] for m in msgs if m["type"] == "task_update"]
+    assert updates[0] == "running" and updates[-1] == "done"
+    assert msgs[-1]["text"] == "Your research is ready. Laptop A wins on battery life."
+    assert audio["type"] == "audio" and audio["turn_id"].startswith("task-")

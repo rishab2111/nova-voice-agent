@@ -20,6 +20,11 @@ SPECULATION = Counter(
     "Speculative turns started at a pause",
     ["outcome"],  # hit | miss | cancelled
 )
+ROUTES = Counter("nova_routes_total", "Turns per specialist chosen by the router", ["agent", "method"])
+ROUTER_SECONDS = Histogram(
+    "nova_router_seconds", "Intent routing time", buckets=(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05)
+)
+BACKGROUND_TASKS = Counter("nova_background_tasks_total", "Background sub-agent tasks", ["agent", "status"])
 PARTIALS = Counter("nova_stt_partials_total", "Live partial transcripts sent")
 
 

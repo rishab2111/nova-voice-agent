@@ -69,6 +69,9 @@ class Agent:
         self.tools = tools
         self.client = client
         self.mcp = mcp
+        # Specialist instructions go in as mid-conversation role:"system" messages (cache-safe). Models
+        # without support answer 400; then they are folded into the user turn instead.
+        self._system_messages = True
         self._system = system_prompt(settings)
         self._tool_defs: list[dict[str, Any]] = tools.schemas()
         if settings.llm_web_search:
@@ -103,6 +106,7 @@ class Agent:
         ctx: ToolContext,
         memory_context: str | None = None,
         tool_gate: asyncio.Event | None = None,
+        agent_note: str | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Append the user turn to `history`, stream the reply, run tools, repeat.
 
@@ -113,6 +117,11 @@ class Agent:
         `tool_gate` supports speculative execution: the model may start streaming
         before the user has provably finished speaking, but no local tool runs
         until the gate is set (the turn is committed).
+
+        `agent_note` carries the routed specialist's instructions. It is appended
+        after the user turn as a role:"system" message, so the cached prefix
+        (system prompt, tools, earlier history) stays byte-identical whichever
+        specialist answers.
         """
         now = datetime.now().astimezone().strftime("%A %d %B %Y, %I:%M %p")
         history.append(
@@ -129,6 +138,11 @@ class Agent:
                 ],
             }
         )
+        if agent_note:
+            if self._system_messages:
+                history.append({"role": "system", "content": agent_note})
+            else:
+                history[-1]["content"].append({"type": "text", "text": f"<agent>{agent_note}</agent>"})
         spoken: list[str] = []
         try:
             stop_reason = None
@@ -148,6 +162,15 @@ class Agent:
                                     yield ToolEnd("web_search", block.tool_use_id, "results received", False)
                         response = await stream.get_final_message()
                     json_retries = 0
+                except anthropic.BadRequestError as e:
+                    if "role 'system' is not supported" not in str(e) or history[-1]["role"] != "system":
+                        raise
+                    # Nothing from this turn was accepted yet, so folding the note in edits no cached prefix.
+                    note = history.pop()["content"]
+                    history[-1]["content"].append({"type": "text", "text": f"<agent>{note}</agent>"})
+                    self._system_messages = False
+                    log.info("model has no mid-conversation system messages; using in-turn notes")
+                    continue
                 except ValueError:
                     # Eagerly-streamed tool input that could not be parsed at all: re-issue the step.
                     json_retries += 1
@@ -221,7 +244,7 @@ def _close_interrupted_turn(history: list[dict[str, Any]], partial: str) -> None
     if not history:
         return
     last = history[-1]
-    if last["role"] == "user":
+    if last["role"] in ("user", "system"):
         # The user's turn (or a tool-result turn) never got a reply.
         note = f"{partial} [interrupted]".strip()
         history.append({"role": "assistant", "content": [{"type": "text", "text": note}]})

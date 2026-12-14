@@ -20,3 +20,4 @@ ignore = ["B008"]
 
 [tool.ruff.lint.per-file-ignores]
 "app/agent/prompts.py" = ["E501"]
+"app/agent/specialists.py" = ["E501"]

@@ -61,6 +61,36 @@ A voice agent has to wait for silence before it knows you're done, which is the 
 
 Measured with real speech played in real time (`scripts/bench_speculation.py`, 5 phrases, CPU): **endpoint → transcript 353 ms → 3 ms (median)**, identical transcripts. The Claude request is already in flight before the endpoint, so its first-token time overlaps the wait too. Speculation costs an extra (cancelled) API call only when you pause mid-sentence and carry on. Turn it off with `NOVA_SPECULATIVE=false`.
 
+## Specialist agents and background sub-agents (Phase 6)
+
+```
+ utterance ─▶ router (bge-small + cues, ~4 ms) ─▶ specialist note ─▶ voice agent (one model, tools, effort)
+                                                                         │ delegate_task
+                                                                         ▼
+                            background sub-agents (own context, web search + fetch, adaptive thinking, effort high)
+                                     │ done                                          │
+                                     ▼                                               ▼
+                         spoken summary when the user is quiet           full report indexed into RAG memory
+```
+
+**Routing without an extra LLM call.** An LLM router would add a model round trip before NOVA could start answering. Instead the utterance is embedded locally with the same bge-small model the memory uses and compared with example utterances for each specialist, and a few keyword cues break near-ties.
+
+| Router eval (`python -m scripts.eval_router`) | Result |
+|---|---|
+| Held-out accuracy (60 utterances, none in the examples) | **86.7%** (52/60) |
+| Latency | **4.2 ms p50** |
+| Keyword-cues-only fallback (no embedder) | 56.7% |
+
+The two parameters (cue bonus, minimum score) were picked by **leave-one-out cross-validation over the router's own examples** (95.1% LOO), never on the held-out set. A misroute is cheap: every specialist can still use every tool. The route changes the turn's guidance, not its capabilities.
+
+**Specialists without breaking the prompt cache.** Changing the system prompt, tool list or effort between requests invalidates Claude's prompt cache. So all foreground specialists share one model, one tool list and one effort setting. The routed specialist's instructions are appended after the user turn as a **mid-conversation `role: "system"` message**, which leaves the cached prefix byte-identical. Models without that feature return a 400; NOVA then falls back to an in-turn note automatically, and a test covers it.
+
+**Background sub-agents** (`delegate_task`) handle research and coding jobs too long for a voice turn. Each is a separate Claude conversation with its own system prompt, server-side **web search + web fetch**, adaptive thinking and `effort: high`. The voice loop can't afford that, but a background job can. Features:
+- runs concurrently (max 3), with progress (searches, pages fetched) streamed to a *Background agents* panel, cancel buttons, a 5-minute timeout, and `pause_turn` continuation;
+- **spoken summary** when it's done, held until neither the user nor NOVA is speaking;
+- the **full report is indexed into long-term memory**, so "what did that research say about battery life?" is answered by the normal recall path;
+- local tools stay behind the speculative-turn gate, so `delegate_task` never fires from a guess.
+
 ## Vision: "what's on my screen?" (Phase 5)
 
 Ask *"what does this error mean?"*, *"summarise this page"* or *"which button do I click?"* and NOVA calls `look_at_screen`. It captures the whole monitor or just the **active window** (Win32 foreground window, DPI-aware), downsizes it and passes the image to Claude inside the tool result.
@@ -106,6 +136,7 @@ Rather than running a second always-on keyword model, the gate reuses the Whispe
 - 💻 **PC control**: open apps and websites, media/volume keys, system status (CPU, RAM, battery)
 - 🗣 **Wake word** ("Hey Nova") with a follow-up window and instant acknowledgement
 - 📚 **Long-term memory + chat with your documents** (hybrid RAG, automatic recall)
+- 🧭 **Specialist agents + background sub-agents**: a ~4 ms local router picks System / Research / Coding / General per turn without breaking the prompt cache; long jobs run as background agents that report back by voice
 - 👁 **Vision**: "what's on my screen?": screenshots of the screen or active window go to Claude as images, and you see a thumbnail of exactly what it saw
 - 🔌 **MCP client**: plug in Gmail, Calendar, GitHub, Spotify, filesystem… as Model Context Protocol servers, with a **spoken-confirmation guardrail** for anything that sends or changes data
 - ⏰ **Timers** that announce themselves out loud
@@ -161,6 +192,7 @@ Try: *"Open YouTube"* · *"Set a one minute timer for tea"* · *"How's my batter
 | Command | What it does |
 |---|---|
 | `python -m scripts.bench_voice` | Benchmarks STT and TTS latency (p50/p90) |
+| `python -m scripts.eval_router` | Router accuracy, confusion matrix and latency on held-out utterances (`--tune` = leave-one-out tuning, `--cues` = fallback) |
 | `python -m scripts.bench_speculation` | Real-time playback benchmark: speculative vs baseline endpoint latency |
 | `python -m scripts.e2e_probe "open youtube"` | Speaks to a running server over WebSocket and prints a timed event log |
 | `pytest -q` / `ruff check .` | Tests / lint |
@@ -178,7 +210,10 @@ backend/
     session.py         Per-connection pipeline: STT → agent → chunker → TTS, barge-in
     agent/agent.py     Streaming Claude tool-use loop (async generator of events)
     agent/prompts.py   Voice-first system prompt (byte-stable for caching)
-    agent/tools/       Typed tool registry, built-in tools, memory tools
+    agent/router.py    Local semantic intent router (bge-small + keyword cues)
+    agent/specialists.py  Specialist instructions + background agent prompts
+    agent/background.py   Background sub-agents + TaskManager
+    agent/tools/       Typed tool registry: built-in, memory, vision, delegation tools
     integrations/      mcp_client.py (MCP manager, stdio + HTTP, confirmation guardrail)
     memory/            embeddings.py (bge-small / hashing) · store.py (hybrid RAG) · ingest.py (PDF, chunking)
     vision/            screen.py (mss capture, active window, resize, JPEG, thumbnail)
@@ -191,7 +226,7 @@ frontend/
   lib/voice-client.ts  WebSocket, mic capture, VAD, gapless playback, barge-in
   lib/vad.ts           Adaptive energy VAD
   public/mic-processor.js  AudioWorklet (16 kHz PCM frames + RMS)
-  components/          Orb (canvas, audio-reactive) · Transcript · ToolLog · LatencyPanel · MemoryPanel · IntegrationsPanel
+  components/          Orb (canvas, audio-reactive) · Transcript · ToolLog · LatencyPanel · MemoryPanel · IntegrationsPanel · TasksPanel
 ```
 
 ## REST API
@@ -203,6 +238,8 @@ frontend/
 | `GET /api/tools` | Registered agent tools |
 | `GET/POST /api/documents`, `DELETE /api/documents/{name}` | List, upload (multipart) and delete documents |
 | `GET /api/memories`, `DELETE /api/memories/{id}` | List and delete saved facts |
+| `GET /api/tasks`, `DELETE /api/tasks/{id}` | Background agent tasks: list, cancel |
+| `GET /api/route?text=…` | Debug: which specialist would answer |
 | `GET /api/integrations`, `POST /api/integrations/{name}/reconnect` | MCP server status and tools; reconnect one |
 
 ## WebSocket protocol
@@ -210,7 +247,7 @@ frontend/
 | Direction | Message |
 |---|---|
 | client → server | binary PCM16 frames (16 kHz mono, 20 ms) · `speech_start` · `speech_end` · `text` · `interrupt` · `reset` · `pause` / `resume` (speculation) · `config` (wake word) · `playback_done` |
-| server → client | `ready` · `state` · `transcript` · `assistant_delta` · `audio` (seq-ordered clips) · `tool` (start/end) · `turn_end` (latency metrics) · `interrupted` · `notification` · `error` · `partial` (live caption) · `recall` · `wake` · `ignored` |
+| server → client | `ready` · `state` · `transcript` · `assistant_delta` · `audio` (seq-ordered clips) · `tool` (start/end) · `turn_end` (latency metrics) · `interrupted` · `notification` · `error` · `partial` (live caption) · `route` (specialist) · `task_update` (background agents) · `recall` · `wake` · `ignored` |
 
 ## Roadmap
 
@@ -219,6 +256,6 @@ frontend/
 - [x] Long-term memory + chat with your documents, hybrid RAG (Phase 2)
 - [x] MCP client: plug in Gmail, Calendar, GitHub, Spotify… as MCP servers, with a confirmation guardrail (Phase 3)
 - [x] Vision: "what's on my screen?" via screenshots (Phase 5)
-- [ ] Multi-agent routing (research / coding / system agents)
+- [x] Multi-agent routing + background sub-agents (Phase 6)
 - [ ] Desktop app (Tauri) with tray and global hotkey
 - [ ] Eval suite: task-success rate over scripted voice tasks

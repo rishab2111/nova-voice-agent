@@ -5,6 +5,7 @@ import { IntegrationsPanel } from "@/components/IntegrationsPanel";
 import { LatencyPanel } from "@/components/LatencyPanel";
 import { MemoryPanel } from "@/components/MemoryPanel";
 import { Orb } from "@/components/Orb";
+import { TasksPanel } from "@/components/TasksPanel";
 import { ToolLog } from "@/components/ToolLog";
 import { Transcript } from "@/components/Transcript";
 import { VoiceClient } from "@/lib/voice-client";
@@ -89,6 +90,7 @@ export default function Home() {
         <div className="flex min-h-0 flex-col gap-4 overflow-y-auto pr-1">
           <LatencyPanel metrics={snap.metrics} endSilenceMs={snap.endSilenceMs} />
           <ToolLog tools={snap.tools} />
+          <TasksPanel tasks={snap.tasks} apiUrl={API_URL} />
           <MemoryPanel apiUrl={API_URL} version={snap.memoryVersion} />
           <IntegrationsPanel apiUrl={API_URL} />
         </div>
