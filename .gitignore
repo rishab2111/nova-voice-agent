@@ -13,3 +13,8 @@ frontend/next-env.d.ts
 
 # MCP server config (may contain tokens); see backend/mcp_servers.example.json
 backend/mcp_servers.json
+
+# Desktop app (Tauri): static export + Rust build output
+frontend/out/
+frontend/src-tauri/target/
+frontend/src-tauri/gen/

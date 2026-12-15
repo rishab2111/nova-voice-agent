@@ -61,6 +61,25 @@ A voice agent has to wait for silence before it knows you're done, which is the 
 
 Measured with real speech played in real time (`scripts/bench_speculation.py`, 5 phrases, CPU): **endpoint → transcript 353 ms → 3 ms (median)**, identical transcripts. The Claude request is already in flight before the endpoint, so its first-token time overlaps the wait too. Speculation costs an extra (cancelled) API call only when you pause mid-sentence and carry on. Turn it off with `NOVA_SPECULATIVE=false`.
 
+## Desktop app: tray + global push-to-talk (Phase 7)
+
+A native shell built with **Tauri 2 (Rust)** around the same UI. The Windows installer is **1.4 MB** (the app itself 3.5 MB) instead of an Electron-sized 100 MB+, because it uses the WebView2 runtime that ships with the OS.
+
+- **Global hold-to-talk hotkey** (`Ctrl+Alt+Space`; set `NOVA_HOTKEY` to change it) works from any app. Windows allows one owner per key combination, so if another app already holds it, NOVA falls back to `Ctrl+Shift+Space`, then `Ctrl+Alt+N`, and the UI shows which one it got. The hotkey works even when NOVA's window is hidden. Press and release arrive from Rust as events. Releasing the key ends the utterance at once, so push-to-talk skips the end-of-speech silence wait altogether. Pressing it while NOVA is talking cuts NOVA off.
+- **System tray:** left-click shows or hides the window. The menu toggles the hands-free mic, stops speech, or quits. The tooltip follows the agent ("NOVA · listening…").
+- **Close to tray** and **single instance:** launching it again focuses the running window. `nova-desktop --quit` makes the running app quit cleanly, the same as the tray's Quit.
+- **No microphone prompt:** the app grants the microphone, and only the microphone, to its own WebView2 window, so the first push-to-talk doesn't stop at an "Allow microphone?" dialog.
+- **Backend launcher:** if nothing is listening on `:8000`, the app starts the Python backend from its venv (`NOVA_BACKEND_DIR`, or the repo's `backend/` in dev builds). It logs to the app log folder and kills the whole process tree on quit. A backend that's already running (Docker, a terminal) is used as is.
+- The browser build is unchanged. The Tauri API loads lazily, only inside the shell.
+
+```powershell
+cd frontend
+npm run desktop          # dev: hot-reloading UI inside the native window
+npm run desktop:build    # release: static export + installer in src-tauri/target/release/bundle/
+```
+
+Building locally needs Rust and, on Windows, the MSVC C++ Build Tools. CI's `desktop` job runs `cargo fmt`, `clippy -D warnings` and `cargo test` on a Windows runner, builds the NSIS installer, and uploads it as a downloadable artifact.
+
 ## Specialist agents and background sub-agents (Phase 6)
 
 ```
@@ -136,6 +155,7 @@ Rather than running a second always-on keyword model, the gate reuses the Whispe
 - 💻 **PC control**: open apps and websites, media/volume keys, system status (CPU, RAM, battery)
 - 🗣 **Wake word** ("Hey Nova") with a follow-up window and instant acknowledgement
 - 📚 **Long-term memory + chat with your documents** (hybrid RAG, automatic recall)
+- 🖥 **Desktop app**: Tauri 2 tray app with a global hold-to-talk hotkey that works from any app; launches the backend for you
 - 🧭 **Specialist agents + background sub-agents**: a ~4 ms local router picks System / Research / Coding / General per turn without breaking the prompt cache; long jobs run as background agents that report back by voice
 - 👁 **Vision**: "what's on my screen?": screenshots of the screen or active window go to Claude as images, and you see a thumbnail of exactly what it saw
 - 🔌 **MCP client**: plug in Gmail, Calendar, GitHub, Spotify, filesystem… as Model Context Protocol servers, with a **spoken-confirmation guardrail** for anything that sends or changes data
@@ -196,6 +216,7 @@ Try: *"Open YouTube"* · *"Set a one minute timer for tea"* · *"How's my batter
 | `python -m scripts.bench_speculation` | Real-time playback benchmark: speculative vs baseline endpoint latency |
 | `python -m scripts.e2e_probe "open youtube"` | Speaks to a running server over WebSocket and prints a timed event log |
 | `pytest -q` / `ruff check .` | Tests / lint |
+| `npm run desktop` (in `frontend/`) | Desktop app with tray + global hotkey (needs Rust) |
 
 > **GPU:** set `NOVA_STT_DEVICE=cuda` after installing the CUDA 12 cuBLAS and cuDNN 9 runtime. If they're missing, NOVA falls back to CPU automatically.
 >
@@ -225,6 +246,8 @@ frontend/
   app/page.tsx         Dashboard
   lib/voice-client.ts  WebSocket, mic capture, VAD, gapless playback, barge-in
   lib/vad.ts           Adaptive energy VAD
+  lib/desktop.ts       Bridge to the Tauri shell (hotkey / tray events), no-op in a browser
+  src-tauri/           Desktop shell (Rust): tray, global push-to-talk, backend launcher
   public/mic-processor.js  AudioWorklet (16 kHz PCM frames + RMS)
   components/          Orb (canvas, audio-reactive) · Transcript · ToolLog · LatencyPanel · MemoryPanel · IntegrationsPanel · TasksPanel
 ```
@@ -257,5 +280,5 @@ frontend/
 - [x] MCP client: plug in Gmail, Calendar, GitHub, Spotify… as MCP servers, with a confirmation guardrail (Phase 3)
 - [x] Vision: "what's on my screen?" via screenshots (Phase 5)
 - [x] Multi-agent routing + background sub-agents (Phase 6)
-- [ ] Desktop app (Tauri) with tray and global hotkey
+- [x] Desktop app (Tauri) with tray and global push-to-talk hotkey (Phase 7)
 - [ ] Eval suite: task-success rate over scripted voice tasks

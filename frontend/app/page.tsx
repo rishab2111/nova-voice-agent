@@ -8,6 +8,7 @@ import { Orb } from "@/components/Orb";
 import { TasksPanel } from "@/components/TasksPanel";
 import { ToolLog } from "@/components/ToolLog";
 import { Transcript } from "@/components/Transcript";
+import { useDesktopBridge } from "@/lib/desktop";
 import { VoiceClient } from "@/lib/voice-client";
 
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8000/ws";
@@ -55,6 +56,7 @@ export default function Home() {
     }
   };
 
+  const desktop = useDesktopBridge(client, snap.state, setMicError);
   const name = snap.info?.assistant ?? "Nova";
 
   return (
@@ -144,6 +146,15 @@ export default function Home() {
             />
             <span className="w-12 font-mono">{snap.endSilenceMs}ms</span>
           </label>
+          {desktop && (
+            <p className={`text-[11px] ${snap.ptt ? "text-cyan-300" : "text-slate-500"}`}>
+              {snap.ptt
+                ? "Push-to-talk: release to send"
+                : desktop.hotkey
+                  ? `Hold ${desktop.hotkey} anywhere to talk`
+                  : "Global hotkey unavailable (taken by another app): set NOVA_HOTKEY"}
+            </p>
+          )}
           {(micError || snap.error) && (
             <p className="max-w-sm text-center text-xs text-rose-400">{micError ?? snap.error}</p>
           )}

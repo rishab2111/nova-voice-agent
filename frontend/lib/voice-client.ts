@@ -73,6 +73,7 @@ export interface Snapshot {
   memoryVersion: number; // bumps when memories/documents may have changed
   partial?: string; // live caption of what the user is saying right now
   tasks: BackgroundTask[]; // background sub-agents, newest first
+  ptt: boolean; // push-to-talk key held (desktop app global hotkey)
 }
 
 const PREROLL_FRAMES = 15; // 300 ms of audio before VAD fired, so first syllables aren't clipped
@@ -91,6 +92,7 @@ export class VoiceClient {
     wake: { enabled: false, awakeUntil: 0 },
     memoryVersion: 0,
     tasks: [],
+    ptt: false,
   };
 
   // capture
@@ -112,6 +114,9 @@ export class VoiceClient {
   private firstAudioTurn?: string;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private closedByUser = false;
+  // Push-to-talk: while held, the VAD is bypassed. A mic opened by push-to-talk is PTT-only (no hands-free turns).
+  private pttHeld = false;
+  private handsFree = true;
 
   constructor(private url: string) {}
 
@@ -132,22 +137,32 @@ export class VoiceClient {
     this.set({ connection: "connecting" });
     const ws = new WebSocket(this.url);
     ws.binaryType = "arraybuffer";
+    // Events from a socket that is no longer current are ignored. React's dev mode mounts twice
+    // (connect, disconnect, connect): without this, the first socket's late onclose marked the live
+    // connection "closed", reset the state, and scheduled a reconnect that orphaned the live socket.
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.set({ connection: "open", error: undefined });
       if (this.snap.wake.enabled) this.sendJson({ type: "config", wake_word: true });
     };
     ws.onclose = () => {
+      if (this.ws !== ws) return;
       this.set({ connection: "closed", state: "idle" });
       if (!this.closedByUser) this.reconnectTimer = setTimeout(() => this.connect(), 1500);
     };
-    ws.onmessage = (e) => this.onMessage(JSON.parse(e.data as string));
+    ws.onmessage = (e) => {
+      if (this.ws === ws) this.onMessage(JSON.parse(e.data as string));
+    };
     this.ws = ws;
   }
 
   disconnect() {
     this.closedByUser = true;
     clearTimeout(this.reconnectTimer);
-    this.ws?.close();
+    const ws = this.ws;
+    this.ws = undefined;
+    ws?.close();
+    this.set({ connection: "closed" });
     this.stopMic();
   }
 
@@ -156,7 +171,9 @@ export class VoiceClient {
   }
 
   // ---------------------------------------------------------------- microphone
-  async startMic() {
+  async startMic(handsFree = true) {
+    this.handsFree = handsFree;
+    if (this.micStream) return;
     this.ensureOutput();
     this.micStream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
@@ -177,10 +194,39 @@ export class VoiceClient {
     this.micStream?.getTracks().forEach((t) => t.stop());
     void this.micCtx?.close();
     this.micCtx = undefined;
-    if (this.vad.speaking) this.sendJson({ type: "speech_end" });
+    this.micStream = undefined;
+    if (this.vad.speaking || this.pttHeld) this.sendJson({ type: "speech_end" });
+    this.pttHeld = false;
     this.vad = new Vad({ ...DEFAULT_VAD, endSilenceMs: this.snap.endSilenceMs });
     this.micLevel = 0;
-    this.set({ micOn: false });
+    this.set({ micOn: false, ptt: false });
+  }
+
+  /** Global hotkey pressed: start an utterance now, cutting NOVA off if it is talking. */
+  async pttDown() {
+    if (this.pttHeld) return;
+    this.pttHeld = true;
+    this.set({ ptt: true });
+    if (!this.micStream) await this.startMic(false);
+    if (!this.pttHeld) return; // released while the mic was opening
+    this.stopPlayback();
+    if (this.snap.state === "thinking" || this.snap.state === "speaking") this.sendJson({ type: "interrupt" });
+    if (!this.vad.speaking) {
+      this.sendJson({ type: "speech_start" });
+      for (const f of this.preroll) this.ws?.send(f);
+    }
+    this.preroll = [];
+    this.vad = new Vad({ ...DEFAULT_VAD, endSilenceMs: this.snap.endSilenceMs });
+    this.set({ state: "listening", partial: undefined });
+  }
+
+  /** Hotkey released: the utterance is over. No end-of-speech wait at all. */
+  pttUp() {
+    if (!this.pttHeld) return;
+    this.pttHeld = false;
+    this.speechEndAt = performance.now();
+    this.sendJson({ type: "speech_end" });
+    this.set({ ptt: false, state: "thinking" });
   }
 
   setEndSilence(ms: number) {
@@ -190,8 +236,12 @@ export class VoiceClient {
 
   private onFrame(rms: number, pcm: ArrayBuffer) {
     this.micLevel = this.micLevel * 0.7 + rms * 0.3;
+    if (this.pttHeld) {
+      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(pcm);
+      return;
+    }
     const assistantAudible = this.isPlaying();
-    const ev = this.vad.push(rms, assistantAudible);
+    const ev = this.handsFree ? this.vad.push(rms, assistantAudible) : null;
 
     if (ev === "start") {
       if (assistantAudible || this.snap.state === "thinking") this.stopPlayback(); // barge-in

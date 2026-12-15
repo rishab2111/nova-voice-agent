@@ -76,7 +76,12 @@ class Settings(BaseSettings):
     mcp_config: str = "mcp_servers.json"
 
     # --- Server ---
-    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    cors_origins: list[str] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://tauri.localhost",  # desktop app (Windows)
+        "tauri://localhost",  # desktop app (macOS / Linux)
+    ]
     data_dir: str = "data"
     log_level: str = "INFO"
 
