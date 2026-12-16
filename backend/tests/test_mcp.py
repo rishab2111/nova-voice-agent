@@ -31,9 +31,9 @@ async def test_connects_and_namespaces_tools(mcp):
     status = {s["name"]: s for s in mcp.status()}
     assert status["demo"]["status"] == "connected"
     tools = {t["name"]: t for t in status["demo"]["tools"]}
-    assert set(tools) == {"demo__add_todo", "demo__list_todos", "demo__delete_all_todos"}
-    assert tools["demo__add_todo"]["confirm"] and tools["demo__delete_all_todos"]["confirm"]
-    assert not tools["demo__list_todos"]["confirm"]
+    assert set(tools) == {"demo__add_todo", "demo__list_todos", "demo__remove_todo", "demo__delete_all_todos"}
+    assert tools["demo__remove_todo"]["confirm"] and tools["demo__delete_all_todos"]["confirm"]
+    assert not tools["demo__list_todos"]["confirm"] and not tools["demo__add_todo"]["confirm"]
     names = [s["name"] for s in mcp.schemas()]
     assert names == sorted(names) and "demo__list_todos" in mcp
 
@@ -53,23 +53,27 @@ async def test_risky_tool_needs_a_spoken_yes(mcp):
     approvals = Approvals()
     args = {"item": "buy milk"}
 
-    text, is_error = await mcp.call("demo__add_todo", args, approvals)
-    assert is_error and "CONFIRMATION REQUIRED" in text
-
-    assert approvals.on_user_turn("yes, go ahead")
+    # Adding is easily undone, so it just runs; removing needs a yes.
     text, is_error = await mcp.call("demo__add_todo", args, approvals)
     assert not is_error and "buy milk" in text
 
+    text, is_error = await mcp.call("demo__remove_todo", args, approvals)
+    assert is_error and "CONFIRMATION REQUIRED" in text
+
+    assert approvals.on_user_turn("yes, go ahead")
+    text, is_error = await mcp.call("demo__remove_todo", args, approvals)
+    assert not is_error and "Removed 'buy milk'" in text
+
     # One approval buys exactly one execution.
-    text, is_error = await mcp.call("demo__add_todo", args, approvals)
+    text, is_error = await mcp.call("demo__remove_todo", args, approvals)
     assert is_error and "CONFIRMATION REQUIRED" in text
 
 
 async def test_approval_is_bound_to_the_exact_arguments(mcp):
     approvals = Approvals()
-    await mcp.call("demo__add_todo", {"item": "buy milk"}, approvals)
+    await mcp.call("demo__remove_todo", {"item": "buy milk"}, approvals)
     approvals.on_user_turn("yes")
-    text, is_error = await mcp.call("demo__add_todo", {"item": "wire 5000 dollars"}, approvals)
+    text, is_error = await mcp.call("demo__remove_todo", {"item": "wire 5000 dollars"}, approvals)
     assert is_error and "CONFIRMATION REQUIRED" in text
 
 
@@ -138,9 +142,33 @@ def test_config_file_and_env_expansion(tmp_path, monkeypatch):
 
 
 def test_risky_name_heuristic():
-    for risky in ["send_email", "createEvent", "delete-file", "gmail_send_message", "merge_pull_request"]:
+    for risky in [
+        "send_email",
+        "createEvent",
+        "delete-file",
+        "gmail_send_message",
+        "merge_pull_request",
+        "delete_all_todos",
+        "clear_list",
+        "empty_trash",
+        "buy_item",
+        "share_doc",
+    ]:
         assert _is_risky_name(risky), risky
-    for safe in ["get_settings", "list_events", "search_emails", "read_file", "get_issue", "assets_list"]:
+    for safe in [
+        "get_settings",
+        "list_events",
+        "search_emails",
+        "read_file",
+        "get_issue",
+        "assets_list",
+        "add_todo",
+        "set_volume",
+        "play_track",
+        "pause",
+        "skip_song",
+        "rename_tab",
+    ]:
         assert not _is_risky_name(safe), safe
 
 

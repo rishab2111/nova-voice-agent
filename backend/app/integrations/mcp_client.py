@@ -45,12 +45,14 @@ MAX_RESULT_CHARS = 8000  # keep tool results voice-sized (and cheap)
 CONNECT_TIMEOUT_S = 60.0  # first `npx -y` run may download a package
 CALL_TIMEOUT_S = 45.0
 
-# Tools whose names look like they change or send something need a spoken "yes" first
-# (unless the server marks them read-only). See Approvals.
+# Tools whose names look like they destroy data, overwrite it, spend money or reach other people
+# need a spoken "yes" first (unless the server marks them read-only). Easily undone actions
+# (add, set, play, pause, skip, rename...) just run: asking before every to-do would be friction.
+# See Approvals.
 _RISKY = re.compile(
-    r"(?:^|[_-])(delete|remove|send|create|update|write|edit|post|reply|forward|pay|transfer|merge|push|"
-    r"move|archive|cancel|close|drop|publish|invite|share|purchase|buy|order|book|kill|reset|"
-    r"commit|upload|rename|set|add|insert|modify|revoke|ban|unsubscribe|trash|play|pause|skip)(?:$|[_-])"
+    r"(?:^|[_-])(delete|remove|clear|wipe|erase|destroy|empty|send|create|update|write|edit|post|reply|"
+    r"forward|pay|transfer|merge|push|move|archive|cancel|close|drop|publish|invite|share|purchase|buy|"
+    r"order|book|kill|reset|commit|upload|modify|revoke|ban|unsubscribe|trash)(?:$|[_-])"
 )
 
 

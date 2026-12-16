@@ -20,6 +20,15 @@ def list_todos() -> list[str]:
 
 
 @server.tool()
+def remove_todo(item: str) -> str:
+    """Remove one item from the to-do list."""
+    if item not in _TODOS:
+        return f"'{item}' is not on the list."
+    _TODOS.remove(item)
+    return f"Removed '{item}'."
+
+
+@server.tool()
 def delete_all_todos() -> str:
     """Delete every to-do item."""
     _TODOS.clear()

@@ -18,3 +18,12 @@ backend/mcp_servers.json
 frontend/out/
 frontend/src-tauri/target/
 frontend/src-tauri/gen/
+
+# Eval output (regenerate: cd backend; python -m evals.run_eval). Self-check runs, bulk and derived files,
+# and the local harness approval stay out; a live run's results.jsonl + summary can be committed.
+.claude/hillclimb/nova-voice-*/
+.claude/hillclimb/**/traces/
+.claude/hillclimb/**/report.html
+.claude/hillclimb/**/state.json
+.claude/hillclimb/**/trajectory/
+.claude/hillclimb/**/harness.sha256

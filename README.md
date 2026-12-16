@@ -80,6 +80,62 @@ npm run desktop:build    # release: static export + installer in src-tauri/targe
 
 Building locally needs Rust and, on Windows, the MSVC C++ Build Tools. CI's `desktop` job runs `cargo fmt`, `clippy -D warnings` and `cargo test` on a Windows runner, builds the NSIS installer, and uploads it as a downloadable artifact.
 
+## Eval suite: task success over scripted voice tasks (Phase 8)
+
+A voice agent needs a number you can trust before and after every change. `backend/evals/`
+holds **40 scripted voice tasks** that NOVA runs through its **real** pipeline, end to end.
+The cases cover:
+- opening apps and sites, media keys, timers, battery;
+- memory and your documents;
+- web research, and background research and coding;
+- "what's on my screen?";
+- an MCP to-do list behind the confirmation guardrail;
+- refusals and an on-screen prompt injection;
+- disfluent speech, ambiguous requests and follow-up turns.
+
+```
+user line ─▶ Kokoro TTS (a different voice) ─▶ 16 kHz mic audio ─▶ VoiceSession: Whisper ─▶ router ─▶ recall ─▶ Claude ─▶ tools
+                                                                       graders ◀── tool calls · spoken reply · end state · latency
+```
+
+- **Real**: the session, Whisper, router, memory, agent loop, guardrail, an MCP server over stdio, and background tasks.
+  **Sandboxed**: opening apps and sites, media keys, timers, system stats and screenshots are recorded or faked, so an
+  eval never touches your PC. Tool schemas stay identical to production.
+- **Graded on what happened, not on wording.** A case passes when:
+  - the right tools ran with the right arguments (nothing forbidden);
+  - the reply is speakable (no markdown, at most 60 words, required facts present);
+  - memory and the to-do list end in the right state (e.g. nothing deleted before you said yes);
+  - **an LLM judge** (`claude-haiku-5-5`, structured output, a different model from the one under test) agrees
+    with the case's one-line criterion.
+- **Reported**:
+  - task success with a 95% CI, and **pass^3** (all 3 repeats pass: reliability, not luck);
+  - success per category;
+  - speech-recognition **WER**;
+  - p50/p90 latency per stage;
+  - tokens and $ cost for NOVA and the judge separately.
+
+  Results use the `results.jsonl` + `traces/` layout from the claude-api skill's eval guide, which renders to an HTML report.
+- **Trustworthy by construction**:
+  - free self-checks run each case's reference answer through the real pipeline (**100%**, 40/40)
+    and a silent NOVA (**0%**);
+  - API errors and timeouts go to `errors.jsonl`, never scored as fails;
+  - every case has a hard time limit;
+  - interrupted runs resume;
+  - live runs refuse to start until you approve a hash of the eval code;
+  - CI runs both self-checks (typed-text mode) on every push.
+- The first self-check run found a real issue. The guardrail asked "shall I go ahead?" before *adding* a to-do.
+  Now only actions that destroy, overwrite, spend or send ask first.
+
+```powershell
+cd backend
+python -m evals.run_eval --mode oracle      # free self-check (~100%)
+python -m evals.run_eval --approve-harness  # once, after reviewing evals/
+python -m evals.run_eval                    # live: needs `ant auth login` or ANTHROPIC_API_KEY (billed)
+```
+
+Measured on this laptop (CPU only), voice path: STT p50 **464 ms**, router p50 **3.7 ms**, WER **2.7%**.
+See [`backend/evals/README.md`](backend/evals/README.md) for every flag, and [`TASKS.md`](backend/evals/TASKS.md) for the cases.
+
 ## Specialist agents and background sub-agents (Phase 6)
 
 ```
@@ -158,9 +214,10 @@ Rather than running a second always-on keyword model, the gate reuses the Whispe
 - 🖥 **Desktop app**: Tauri 2 tray app with a global hold-to-talk hotkey that works from any app; launches the backend for you
 - 🧭 **Specialist agents + background sub-agents**: a ~4 ms local router picks System / Research / Coding / General per turn without breaking the prompt cache; long jobs run as background agents that report back by voice
 - 👁 **Vision**: "what's on my screen?": screenshots of the screen or active window go to Claude as images, and you see a thumbnail of exactly what it saw
-- 🔌 **MCP client**: plug in Gmail, Calendar, GitHub, Spotify, filesystem… as Model Context Protocol servers, with a **spoken-confirmation guardrail** for anything that sends or changes data
+- 🔌 **MCP client**: plug in Gmail, Calendar, GitHub, Spotify, filesystem… as Model Context Protocol servers, with a **spoken-confirmation guardrail** for anything that sends, spends, overwrites or deletes
 - ⏰ **Timers** that announce themselves out loud
 - 📊 **Observability**: per-turn latency breakdown in the UI, Prometheus metrics, structured logs
+- 📏 **Eval suite**: 40 scripted voice tasks through the real pipeline (TTS → Whisper → agent), graded on tool calls, end state and an LLM judge; task success, pass^3, WER and per-stage latency
 - 🧪 **Tests**: chunker, tool validation and safety, history repair after interruption, and a full WebSocket pipeline test with fakes
 - 🐳 **Docker Compose** + **GitHub Actions CI** (lint, format, tests, type-check, build)
 
@@ -180,7 +237,7 @@ NOVA is an **MCP client**, so any [Model Context Protocol](https://modelcontextp
 
 - **Transports**: stdio (local processes; `npx`, `uvx`, `python`) and Streamable HTTP (remote servers with headers). `${VAR}` is expanded from the environment, so tokens live in `.env`, not in the config.
 - **Isolation**: each server runs in its own task and connects in the background. A server that crashes or is missing never blocks startup or other servers; its stderr shows in the UI. Tools are namespaced `server__tool`.
-- **Spoken-confirmation guardrail**: tools that send or change something (MCP `destructiveHint`, or names like `send_*`, `create_*`, `delete_*`, `merge_*`) are **not executed on the first call**. NOVA reads the action back ("I'll email Priya 'running late'. Shall I go ahead?"), and only a clear spoken *yes* on the next turn unlocks **that exact call, once**, with the same tool and identical arguments. This is enforced in code rather than in the prompt, so a prompt injection hidden in an email or web page can't get the model to send something you never approved. Override per server with `"confirm": "always" | "never"`.
+- **Spoken-confirmation guardrail**: tools that send, spend, overwrite or destroy something (MCP `destructiveHint`, or names like `send_*`, `create_*`, `delete_*`, `clear_*`, `merge_*`) are **not executed on the first call**; easily undone ones (`add_*`, `set_*`, play/pause/skip) just run. NOVA reads the action back ("I'll email Priya 'running late'. Shall I go ahead?"), and only a clear spoken *yes* on the next turn unlocks **that exact call, once**, with the same tool and identical arguments. This is enforced in code rather than in the prompt, so a prompt injection hidden in an email or web page can't get the model to send something you never approved. Override per server with `"confirm": "always" | "never"`.
 - **Validation**: arguments are checked against each tool's JSON Schema before the call. Results are flattened to text and capped at 8 KB to keep turns fast.
 - **UI**: the Integrations panel shows status, connect time, tools ("asks first" badges), errors and a reconnect button. The action log shows *awaiting your yes* on guarded calls.
 
@@ -240,6 +297,7 @@ backend/
     vision/            screen.py (mss capture, active window, resize, JPEG, thumbnail)
     voice/             stt.py (faster-whisper) · tts.py (Kokoro / edge) · chunker.py · wake.py
     metrics.py         Turn timers + Prometheus histograms
+  evals/               Eval suite: voice_tasks.json · harness (real session, sandboxed tools) · graders · judge · run_eval
   tests/               pytest suite
   scripts/             bench_voice · e2e_probe · download_models
 frontend/
@@ -281,4 +339,4 @@ frontend/
 - [x] Vision: "what's on my screen?" via screenshots (Phase 5)
 - [x] Multi-agent routing + background sub-agents (Phase 6)
 - [x] Desktop app (Tauri) with tray and global push-to-talk hotkey (Phase 7)
-- [ ] Eval suite: task-success rate over scripted voice tasks
+- [x] Eval suite: task-success rate over scripted voice tasks (Phase 8)
