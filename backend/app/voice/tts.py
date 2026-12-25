@@ -16,7 +16,7 @@ import os
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -49,12 +49,31 @@ class EdgeTTS:
         return b"".join(parts)
 
 
+class AbortableSession:
+    """An ONNX session whose running inference can be stopped from another thread.
+
+    Without this, a barge-in still waits for the sentence being synthesised to
+    finish before the next reply can start.
+    """
+
+    def __init__(self, session: Any):
+        self._session = session
+        self.run_options: Any = None  # set by the (single) worker thread before each clip
+
+    def run(self, output_names: Any, inputs: Any) -> Any:
+        return self._session.run(output_names, inputs, self.run_options)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
 class KokoroTTS:
     name = "kokoro"
 
     def __init__(self, settings: Settings):
         self.s = settings
         self._k = None
+        self._session: AbortableSession | None = None
         # Serialise inference: ONNX Runtime already uses every core per call.
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
 
@@ -73,15 +92,24 @@ class KokoroTTS:
         session = ort.InferenceSession(
             self.s.kokoro_model_path, sess_options=opts, providers=["CPUExecutionProvider"]
         )
-        self._k = Kokoro.from_session(session, self.s.kokoro_voices_path)
+        self._session = AbortableSession(session)
+        self._k = Kokoro.from_session(self._session, self.s.kokoro_voices_path)
         self._create("Warm up.")  # first inference allocates buffers
 
     async def synthesize(self, text: str) -> bytes:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._pool, self._create, text)
+        import onnxruntime as ort
 
-    def _create(self, text: str) -> bytes:
-        assert self._k is not None, "call load() first"
+        options = ort.RunOptions()
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(self._pool, self._create, text, options)
+        except asyncio.CancelledError:
+            options.terminate = True  # frees the worker now instead of after this sentence
+            raise
+
+    def _create(self, text: str, options: Any = None) -> bytes:
+        assert self._k is not None and self._session is not None, "call load() first"
+        self._session.run_options = options
         samples, sr = self._k.create(text, voice=self.s.kokoro_voice, speed=self.s.kokoro_speed, lang="en-us")
         return to_wav(samples, sr)
 

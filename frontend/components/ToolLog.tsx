@@ -7,7 +7,7 @@ export function ToolLog({ tools }: { tools: ToolEvent[] }) {
     <section className="panel flex min-h-40 flex-1 flex-col">
       <header className="panel-title">
         <span>Agent actions</span>
-        <span className="text-[11px] text-slate-500">{tools.length} calls</span>
+        <span className="text-[11px] text-slate-500">{tools.length} {tools.length === 1 ? "call" : "calls"}</span>
       </header>
       <ul className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
         {tools.length === 0 && (

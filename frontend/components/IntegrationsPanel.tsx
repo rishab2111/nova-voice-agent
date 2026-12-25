@@ -81,7 +81,7 @@ export function IntegrationsPanel({ apiUrl }: { apiUrl: string }) {
                   {i.name}
                   <span className="ml-2 font-normal text-slate-500">
                     {i.status === "connected"
-                      ? `${i.tools.length} tools · ${i.transport}${i.connect_ms ? ` · ${i.connect_ms} ms` : ""}`
+                      ? `${i.tools.length} ${i.tools.length === 1 ? "tool" : "tools"} · ${i.transport}${i.connect_ms ? ` · ${i.connect_ms} ms` : ""}`
                       : i.status}
                   </span>
                 </button>

@@ -92,3 +92,8 @@ async def test_hits_report_keyword_agreement(store):
     await store.add(["Totally unrelated sentence about cooking pasta"], "doc", "food.md")
     hits = await store.search("who owns the database", k=2)
     assert hits[0].source == "notes.md" and hits[0].lexical
+
+
+def test_damaged_pdf_is_a_clear_error():
+    with pytest.raises(ValueError, match="damaged or password-protected"):
+        extract_text("broken.pdf", b"%PDF-1.4 not really a pdf")

@@ -48,6 +48,16 @@ The architecture is built around one number: **time from when you stop talking t
 
 Speech recognition was 100% accurate on the benchmark phrases. End-to-end "you stop → NOVA speaks" is shown live in the UI's latency panel (p50/p90, split into STT / memory recall / LLM first token / TTS) and exported as Prometheus histograms at `/metrics`.
 
+Two things keep it fast outside a benchmark (first audio p50 on a laptop **running on battery**, with a scripted LLM so only NOVA's own time counts; 6 runs each, before and after both changes):
+
+| | Before | After |
+|---|---|---|
+| Plain reply | 5.0 s | **1.0 s** |
+| Reply right after interrupting NOVA | 10.3 s | **1.2 s** |
+
+- **No background throttling.** On battery, Windows 11 moves windowless programs onto low-power cores, which made speech synthesis about 4x slower. NOVA opts out at startup (`app/power.py`).
+- **Interrupting aborts speech synthesis mid-sentence.** The ONNX inference itself is stopped, so the next reply doesn't wait behind audio nobody will hear.
+
 ## Speculative turns (Phase 4)
 
 A voice agent has to wait for silence before it knows you're done, which is the 550 ms "endpoint wait". NOVA doesn't sit idle during it:

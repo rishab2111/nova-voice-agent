@@ -60,6 +60,7 @@ class WhisperSTT:
 
     async def transcribe(self, pcm16: bytes) -> str:
         """Transcribe little-endian int16 mono PCM at 16 kHz."""
+        pcm16 = pcm16[: len(pcm16) & ~1]  # a cut-off frame can leave half a sample at the end
         audio = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
         if audio.size < SAMPLE_RATE * 0.2:  # < 200 ms: almost certainly noise
             return ""

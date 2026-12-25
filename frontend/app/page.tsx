@@ -60,7 +60,7 @@ export default function Home() {
   const name = snap.info?.assistant ?? "Nova";
 
   return (
-    <main className="mx-auto flex h-dvh max-w-[1400px] flex-col gap-4 p-4 md:p-6">
+    <main className="mx-auto flex min-h-dvh max-w-[1400px] lg:h-dvh lg:min-h-0 flex-col gap-4 p-4 md:p-6">
       <header className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <div className="h-2.5 w-2.5 rounded-full bg-cyan-400 shadow-[0_0_12px_2px] shadow-cyan-400/60" />
@@ -88,8 +88,9 @@ export default function Home() {
         </div>
       </header>
 
+      {/* Narrow screens: one scrolling column (voice, conversation, then panels). Wide: three fixed columns. */}
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[1fr_1.2fr_1fr]">
-        <div className="flex min-h-0 flex-col gap-4 overflow-y-auto pr-1">
+        <div className="order-last flex min-h-0 flex-col gap-4 lg:order-none lg:overflow-y-auto lg:pr-1">
           <LatencyPanel metrics={snap.metrics} endSilenceMs={snap.endSilenceMs} />
           <ToolLog tools={snap.tools} />
           <TasksPanel tasks={snap.tasks} apiUrl={API_URL} />
@@ -119,7 +120,12 @@ export default function Home() {
             <button onClick={() => client.interrupt()} className="btn rounded-full bg-slate-800 px-4 py-2 text-xs">
               Stop
             </button>
-            <button onClick={() => client.reset()} className="btn rounded-full bg-slate-800 px-4 py-2 text-xs">
+            <button
+              onClick={() => {
+                setMicError(undefined);
+                client.reset();
+              }}
+              className="btn rounded-full bg-slate-800 px-4 py-2 text-xs">
               New chat
             </button>
           </div>
@@ -160,13 +166,14 @@ export default function Home() {
           )}
         </div>
 
-        <div className="flex min-h-0 flex-col gap-4">
+        <div className="flex h-[60dvh] min-h-0 flex-col gap-4 lg:h-auto">
           <Transcript messages={snap.messages} name={name} partial={snap.partial} />
           <form
             className="flex gap-2"
             onSubmit={(e) => {
               e.preventDefault();
-              if (!text.trim()) return;
+              if (!text.trim() || snap.connection !== "open") return; // keep the draft while offline
+              setMicError(undefined);
               client.sendText(text.trim());
               setText("");
             }}
@@ -177,7 +184,12 @@ export default function Home() {
               placeholder="…or type a message"
               className="min-w-0 flex-1 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2.5 text-sm outline-none focus:border-cyan-500"
             />
-            <button className="btn rounded-xl bg-cyan-500 px-4 text-sm font-medium text-slate-950">Send</button>
+            <button
+              disabled={snap.connection !== "open"}
+              className="btn rounded-xl bg-cyan-500 px-4 text-sm font-medium text-slate-950"
+            >
+              Send
+            </button>
           </form>
         </div>
       </div>

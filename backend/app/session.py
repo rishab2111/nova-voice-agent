@@ -164,7 +164,14 @@ class VoiceSession:
                     if len(self.audio) < MAX_UTTERANCE_BYTES:
                         self.audio.extend(msg["bytes"])
                 elif msg.get("text") is not None:
-                    await self._on_control(json.loads(msg["text"]))
+                    try:
+                        control = json.loads(msg["text"])
+                    except ValueError:
+                        control = None
+                    if isinstance(control, dict):
+                        await self._on_control(control)
+                    else:  # one bad frame must not end the conversation
+                        log.warning("ignoring malformed control message")
         except WebSocketDisconnect:
             pass
         finally:
@@ -202,10 +209,10 @@ class VoiceSession:
                 SPECULATION.labels("cancelled").inc()
                 spec = None
             self._start_turn(audio=audio, spec=spec)
-        elif kind == "text" and str(msg.get("text", "")).strip():
+        elif kind == "text" and isinstance(msg.get("text"), str) and msg["text"].strip():
             await self._drop_spec("cancelled")
             await self._cancel_turn()
-            self._start_turn(text=str(msg["text"]).strip()[:4000])
+            self._start_turn(text=msg["text"].strip()[:4000])
         elif kind == "interrupt":
             await self._drop_spec("cancelled")
             await self._cancel_turn()
@@ -219,6 +226,7 @@ class VoiceSession:
                 self._open_followup()
                 await self.send({"type": "wake", "enabled": self.wake_mode, "awake_ms": self._awake_ms()})
         elif kind == "reset":
+            await self._drop_spec("cancelled")
             await self._cancel_turn()
             self.history.clear()
             await self.send({"type": "state", "state": "idle"})
@@ -401,10 +409,14 @@ class VoiceSession:
             source = self.agent.run_turn(
                 self.history, text, self.ctx, memory_context=memory_context, **self._note(route)
             )
+        spoke, after_tool = False, False
         try:
             async with contextlib.aclosing(source) as events:
                 async for ev in events:
                     if isinstance(ev, TextDelta):
+                        if after_tool and spoke and ev.text and not ev.text[0].isspace():
+                            ev = TextDelta(" " + ev.text)  # "Let me check." + "Done." are separate blocks
+                        spoke, after_tool = spoke or bool(ev.text), after_tool and not ev.text
                         if "llm_first_token" not in timer.marks:
                             LLM_TTFT_SECONDS.observe(timer.since("recall") / 1000)
                             timer.mark("llm_first_token")
@@ -415,6 +427,7 @@ class VoiceSession:
                         # Finish the sentence before the tool call so it is spoken right away.
                         for sentence in chunker.flush():
                             speak(sentence)
+                        after_tool = True
                         timer.mark(f"tool:{ev.name}")
                         await self.send(
                             {

@@ -78,6 +78,16 @@ export interface Snapshot {
 
 const PREROLL_FRAMES = 15; // 300 ms of audio before VAD fired, so first syllables aren't clipped
 
+/** Turn the browser's terse microphone errors into something a person can act on. */
+function micError(e: unknown): Error {
+  const name = e instanceof Error ? e.name : "";
+  if (name === "NotAllowedError")
+    return new Error("Microphone access is blocked. Allow it in your browser's site settings, then try again.");
+  if (name === "NotFoundError") return new Error("No microphone found. Plug one in, then try again.");
+  if (name === "NotReadableError") return new Error("Another app is using the microphone. Close it, then try again.");
+  return e instanceof Error ? e : new Error("Microphone unavailable");
+}
+
 export class VoiceClient {
   private ws?: WebSocket;
   private listeners = new Set<() => void>();
@@ -97,6 +107,8 @@ export class VoiceClient {
 
   // capture
   private micCtx?: AudioContext;
+  private micOpening?: Promise<void>;
+  private micEpoch = 0; // bumped by stopMic, so a mic that is still opening knows it was cancelled
   private micStream?: MediaStream;
   private node?: AudioWorkletNode;
   private vad = new Vad();
@@ -116,7 +128,9 @@ export class VoiceClient {
   private closedByUser = false;
   // Push-to-talk: while held, the VAD is bypassed. A mic opened by push-to-talk is PTT-only (no hands-free turns).
   private pttHeld = false;
+  private pttStarted = false; // the server was told about this push-to-talk utterance
   private handsFree = true;
+  private noteSeq = 0;
 
   constructor(private url: string) {}
 
@@ -147,7 +161,8 @@ export class VoiceClient {
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
-      this.set({ connection: "closed", state: "idle" });
+      this.markInterrupted();
+      this.set({ connection: "closed", state: "idle", partial: undefined });
       if (!this.closedByUser) this.reconnectTimer = setTimeout(() => this.connect(), 1500);
     };
     ws.onmessage = (e) => {
@@ -170,33 +185,63 @@ export class VoiceClient {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
+  private sendPcm(pcm: ArrayBuffer) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(pcm);
+  }
+
   // ---------------------------------------------------------------- microphone
   async startMic(handsFree = true) {
     this.handsFree = handsFree;
     if (this.micStream) return;
-    this.ensureOutput();
-    this.micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-    });
-    // The browser resamples the mic to 16 kHz for us: exactly what Whisper wants.
-    this.micCtx = new AudioContext({ sampleRate: 16000 });
-    await this.micCtx.audioWorklet.addModule("/mic-processor.js");
-    const src = this.micCtx.createMediaStreamSource(this.micStream);
-    this.node = new AudioWorkletNode(this.micCtx, "mic-processor");
-    this.node.port.onmessage = (e: MessageEvent<{ rms: number; pcm: ArrayBuffer }>) =>
-      this.onFrame(e.data.rms, e.data.pcm);
-    src.connect(this.node);
+    // A second click while the permission prompt is open joins the first request.
+    this.micOpening ??= this.openMic().finally(() => (this.micOpening = undefined));
+    return this.micOpening;
+  }
+
+  private async openMic() {
+    const epoch = this.micEpoch;
+    let stream: MediaStream | undefined;
+    let ctx: AudioContext | undefined;
+    const release = () => {
+      stream?.getTracks().forEach((t) => t.stop());
+      void ctx?.close();
+    };
+    try {
+      if (!navigator.mediaDevices) throw new Error("The microphone only works on localhost or over https.");
+      this.ensureOutput();
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+      // The browser resamples the mic to 16 kHz for us: exactly what Whisper wants.
+      ctx = new AudioContext({ sampleRate: 16000 });
+      await ctx.audioWorklet.addModule("/mic-processor.js");
+      if (epoch !== this.micEpoch) return release(); // switched off while it was opening
+      const src = ctx.createMediaStreamSource(stream);
+      const node = new AudioWorkletNode(ctx, "mic-processor");
+      node.port.onmessage = (e: MessageEvent<{ rms: number; pcm: ArrayBuffer }>) =>
+        this.onFrame(e.data.rms, e.data.pcm);
+      src.connect(node);
+      this.node = node;
+      this.micCtx = ctx;
+      this.micStream = stream;
+    } catch (e) {
+      release(); // leave nothing half-open, so the next attempt starts clean
+      throw micError(e);
+    }
     this.set({ micOn: true });
   }
 
   stopMic() {
+    this.micEpoch++;
     this.node?.disconnect();
+    this.node = undefined;
+    this.preroll = [];
     this.micStream?.getTracks().forEach((t) => t.stop());
     void this.micCtx?.close();
     this.micCtx = undefined;
     this.micStream = undefined;
-    if (this.vad.speaking || this.pttHeld) this.sendJson({ type: "speech_end" });
-    this.pttHeld = false;
+    if (this.vad.speaking || this.pttStarted) this.sendJson({ type: "speech_end" });
+    this.pttHeld = this.pttStarted = false;
     this.vad = new Vad({ ...DEFAULT_VAD, endSilenceMs: this.snap.endSilenceMs });
     this.micLevel = 0;
     this.set({ micOn: false, ptt: false });
@@ -207,14 +252,23 @@ export class VoiceClient {
     if (this.pttHeld) return;
     this.pttHeld = true;
     this.set({ ptt: true });
-    if (!this.micStream) await this.startMic(false);
+    if (!this.micStream) {
+      try {
+        await this.startMic(this.micOpening ? this.handsFree : false);
+      } catch (e) {
+        this.pttHeld = false;
+        this.set({ ptt: false });
+        throw e;
+      }
+    }
     if (!this.pttHeld) return; // released while the mic was opening
     this.stopPlayback();
     if (this.snap.state === "thinking" || this.snap.state === "speaking") this.sendJson({ type: "interrupt" });
     if (!this.vad.speaking) {
       this.sendJson({ type: "speech_start" });
-      for (const f of this.preroll) this.ws?.send(f);
+      for (const f of this.preroll) this.sendPcm(f);
     }
+    this.pttStarted = true;
     this.preroll = [];
     this.vad = new Vad({ ...DEFAULT_VAD, endSilenceMs: this.snap.endSilenceMs });
     this.set({ state: "listening", partial: undefined });
@@ -224,6 +278,8 @@ export class VoiceClient {
   pttUp() {
     if (!this.pttHeld) return;
     this.pttHeld = false;
+    if (!this.pttStarted) return this.set({ ptt: false }); // released before the mic had opened
+    this.pttStarted = false;
     this.speechEndAt = performance.now();
     this.sendJson({ type: "speech_end" });
     this.set({ ptt: false, state: "thinking" });
@@ -237,7 +293,7 @@ export class VoiceClient {
   private onFrame(rms: number, pcm: ArrayBuffer) {
     this.micLevel = this.micLevel * 0.7 + rms * 0.3;
     if (this.pttHeld) {
-      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(pcm);
+      this.sendPcm(pcm);
       return;
     }
     const assistantAudible = this.isPlaying();
@@ -246,13 +302,13 @@ export class VoiceClient {
     if (ev === "start") {
       if (assistantAudible || this.snap.state === "thinking") this.stopPlayback(); // barge-in
       this.sendJson({ type: "speech_start" });
-      for (const f of this.preroll) this.ws?.send(f);
+      for (const f of this.preroll) this.sendPcm(f);
       this.preroll = [];
       this.set({ state: "listening", partial: undefined });
     }
     if (ev === "pause" || ev === "resume") this.sendJson({ type: ev });
     if (this.vad.speaking) {
-      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(pcm);
+      this.sendPcm(pcm);
     } else {
       this.preroll.push(pcm);
       if (this.preroll.length > PREROLL_FRAMES) this.preroll.shift();
@@ -289,7 +345,7 @@ export class VoiceClient {
   reset() {
     this.stopPlayback();
     this.sendJson({ type: "reset" });
-    this.set({ messages: [], tools: [], metrics: [] });
+    this.set({ messages: [], tools: [], metrics: [], error: undefined, partial: undefined });
   }
 
   // ---------------------------------------------------------------- playback
@@ -341,8 +397,8 @@ export class VoiceClient {
       } catch {
         return;
       }
-      const isTimer = turnId.startsWith("timer-");
-      if (!isTimer && turnId !== this.activeTurn) return; // stale clip from an interrupted turn
+      const announcement = /^(timer|task)-/.test(turnId); // spoken outside any turn
+      if (!announcement && turnId !== this.activeTurn) return; // stale clip from an interrupted turn
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.connect(this.analyser!);
@@ -357,7 +413,7 @@ export class VoiceClient {
           if (this.snap.state === "speaking") this.set({ state: "idle" });
         }
       };
-      if (!isTimer && this.firstAudioTurn !== turnId && this.speechEndAt !== undefined) {
+      if (!announcement && this.firstAudioTurn !== turnId && this.speechEndAt !== undefined) {
         this.firstAudioTurn = turnId;
         const perceived = performance.now() - this.speechEndAt + (startAt - ctx.currentTime) * 1000;
         this.updateMetrics(turnId, { perceivedMs: Math.round(perceived) });
@@ -427,7 +483,7 @@ export class VoiceClient {
           partial: undefined,
           messages: [
             ...this.snap.messages,
-            { id: `i-${Date.now()}`, role: "system" as const, text: m.text, muted: true },
+            { id: `i-${this.noteSeq++}`, role: "system" as const, text: m.text, muted: true },
           ].slice(-200),
         });
         break;
@@ -473,7 +529,7 @@ export class VoiceClient {
         break;
       case "notification":
         this.set({
-          messages: [...this.snap.messages, { id: `n-${Date.now()}`, role: "system", text: m.text }],
+          messages: [...this.snap.messages, { id: `n-${this.noteSeq++}`, role: "system", text: m.text }],
         });
         break;
       case "interrupted":
@@ -491,7 +547,8 @@ export class VoiceClient {
 
   private markInterrupted() {
     const last = this.snap.messages[this.snap.messages.length - 1];
-    if (last?.role === "assistant" && this.snap.state === "speaking" && !last.interrupted) {
+    // Cut off mid-sentence, or before the first word (which would otherwise show "…" forever).
+    if (last?.role === "assistant" && (this.snap.state === "speaking" || !last.text) && !last.interrupted) {
       this.set({
         messages: this.snap.messages.map((msg) => (msg === last ? { ...msg, interrupted: true } : msg)),
       });

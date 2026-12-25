@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 
+import pytest
 from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
 
@@ -269,3 +270,37 @@ def test_background_task_result_is_announced():
     assert updates[0] == "running" and updates[-1] == "done"
     assert msgs[-1]["text"] == "Your research is ready. Laptop A wins on battery life."
     assert audio["type"] == "audio" and audio["turn_id"].startswith("task-")
+
+
+@pytest.mark.parametrize("bad", ["{oops", "[1,2]", "5", "{}", json.dumps({"type": "text", "text": None})])
+def test_malformed_messages_are_ignored(bad):
+    with make_client(FakeAgent()).websocket_connect("/ws") as ws:
+        collect_until(ws, "ready")
+        ws.send_text(bad)
+        ws.send_text(json.dumps({"type": "config"}))
+        assert [m["type"] for m in collect_until(ws, "wake")] == ["wake"]  # still connected, no turn started
+
+
+async def test_odd_length_audio_is_accepted():
+    from app.voice.stt import WhisperSTT
+
+    stt = WhisperSTT(Settings())
+    stt._transcribe_sync = lambda audio: f"{audio.size} samples"
+    assert await stt.transcribe(b"\x00" * 16001) == "8000 samples"
+
+
+class CheckingAgent:
+    async def run_turn(self, history, text, ctx, memory_context=None, tool_gate=None, agent_note=None):
+        yield TextDelta("Let me check.")
+        yield ToolStart("system_status", {}, "t1")
+        yield ToolEnd("system_status", "t1", "{}", False)
+        yield TextDelta("All")
+        yield TextDelta(" good.")
+        yield TurnDone("end_turn")
+
+
+def test_text_around_a_tool_call_is_separated():
+    with make_client(CheckingAgent()).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "text", "text": "status?"}))
+        msgs = collect_until(ws, "turn_end")
+    assert "".join(m["text"] for m in msgs if m["type"] == "assistant_delta") == "Let me check. All good."

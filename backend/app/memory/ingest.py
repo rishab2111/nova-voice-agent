@@ -14,8 +14,11 @@ def extract_text(filename: str, data: bytes) -> str:
     if ext == ".pdf":
         from pypdf import PdfReader
 
-        reader = PdfReader(io.BytesIO(data))
-        return "\n\n".join((page.extract_text() or "") for page in reader.pages)
+        try:
+            reader = PdfReader(io.BytesIO(data))
+            return "\n\n".join((page.extract_text() or "") for page in reader.pages)
+        except Exception as e:  # pypdf raises many types on damaged or password-protected files
+            raise ValueError("Couldn't read this PDF; it may be damaged or password-protected") from e
     text = data.decode("utf-8", errors="replace")
     if ext == ".html":
         text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)

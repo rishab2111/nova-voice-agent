@@ -533,5 +533,5 @@ async def run_case(env: Env, case: dict[str, Any], rec: Recorder) -> dict[str, A
             with contextlib.suppress(Exception):
                 await mcp.stop()
         if store is not None:
-            store.db.close()
+            store.close()
         shutil.rmtree(tmp, ignore_errors=True)

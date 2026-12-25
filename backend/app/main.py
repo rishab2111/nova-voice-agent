@@ -26,6 +26,7 @@ from app.config import Settings, get_settings  # noqa: E402
 from app.integrations import MCPManager  # noqa: E402
 from app.memory import FastEmbedder, MemoryStore  # noqa: E402
 from app.memory.ingest import chunk_text, extract_text  # noqa: E402
+from app.power import disable_background_throttling  # noqa: E402
 from app.session import VoiceSession  # noqa: E402
 from app.voice.stt import WhisperSTT  # noqa: E402
 from app.voice.tts import create_tts  # noqa: E402
@@ -50,6 +51,7 @@ def create_memory(s: Settings) -> MemoryStore | None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    disable_background_throttling()
     stt = WhisperSTT(settings)
     client = anthropic.AsyncAnthropic(max_retries=1)
     mcp = MCPManager.from_file(settings.mcp_config)
@@ -92,6 +94,8 @@ async def lifespan(app: FastAPI):
         await app.state.tasks.shutdown()
     await mcp.stop()
     await client.close()
+    if memory is not None:
+        memory.close()
 
 
 app = FastAPI(title="NOVA", version="0.6.0", lifespan=lifespan)

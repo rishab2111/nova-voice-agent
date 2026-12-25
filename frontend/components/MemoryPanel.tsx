@@ -59,7 +59,9 @@ export function MemoryPanel({ apiUrl, version }: { apiUrl: string; version: numb
   };
 
   const remove = async (path: string) => {
-    await fetch(`${apiUrl}${path}`, { method: "DELETE" });
+    setError(undefined);
+    const res = await fetch(`${apiUrl}${path}`, { method: "DELETE" }).catch(() => undefined);
+    if (!res?.ok && res?.status !== 404) setError("Couldn't delete that. Is the backend running?");
     void refresh();
   };
 
@@ -100,13 +102,13 @@ export function MemoryPanel({ apiUrl, version }: { apiUrl: string; version: numb
             </li>
           ) : (
             docs.map((d) => (
-              <li key={d.name} className="group flex items-center justify-between rounded-lg bg-slate-900/60 px-3 py-1.5">
+              <li key={d.name} className="group flex items-center justify-between gap-2 rounded-lg bg-slate-900/60 px-3 py-1.5">
                 <span className="truncate text-slate-200">📄 {d.name}</span>
-                <span className="flex items-center gap-2 text-slate-500">
-                  {d.chunks} chunks
+                <span className="flex shrink-0 items-center gap-2 text-slate-500">
+                  {d.chunks} {d.chunks === 1 ? "chunk" : "chunks"}
                   <button
                     onClick={() => remove(`/api/documents/${encodeURIComponent(d.name)}`)}
-                    className="text-rose-400 opacity-0 group-hover:opacity-100"
+                    className="text-rose-400 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                     aria-label={`Delete ${d.name}`}
                   >
                     ✕
@@ -124,7 +126,7 @@ export function MemoryPanel({ apiUrl, version }: { apiUrl: string; version: numb
                 <span className="text-slate-200">{m.text}</span>
                 <button
                   onClick={() => remove(`/api/memories/${m.id}`)}
-                  className="text-rose-400 opacity-0 group-hover:opacity-100"
+                  className="text-rose-400 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                   aria-label="Forget this"
                 >
                   ✕

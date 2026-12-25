@@ -142,6 +142,9 @@ class NoSTT:
 
 
 async def build_env(args: argparse.Namespace):
+    from app.power import disable_background_throttling
+
+    disable_background_throttling()  # same speed the live server gets
     from app.agent.router import Router
     from app.config import Settings
     from app.memory.embeddings import FastEmbedder, HashEmbedder

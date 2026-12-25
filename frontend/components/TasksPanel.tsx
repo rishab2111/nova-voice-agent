@@ -23,7 +23,7 @@ export function TasksPanel({ tasks, apiUrl }: { tasks: BackgroundTask[]; apiUrl:
     <section className="panel flex shrink-0 flex-col">
       <header className="panel-title">
         <span>Background agents</span>
-        <span className="text-[11px] text-slate-500">{running ? `${running} running` : `${tasks.length} tasks`}</span>
+        <span className="text-[11px] text-slate-500">{running ? `${running} running` : `${tasks.length} ${tasks.length === 1 ? "task" : "tasks"}`}</span>
       </header>
       {tasks.length === 0 ? (
         <p className="text-xs text-slate-500">

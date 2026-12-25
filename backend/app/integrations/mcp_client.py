@@ -223,6 +223,7 @@ class _Server:
         self._ready = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._errlog: Any = None
+        self._http: Any = None  # HTTP client for url servers
 
     def start(self) -> None:
         if self.cfg.disabled:
@@ -290,6 +291,17 @@ class _Server:
                 self.status = "error"
                 self.error = self.error or "disconnected"
             self._ready.set()
+            await self._release()
+
+    async def _release(self) -> None:
+        """Close what the transport borrowed: it closes neither the stderr log nor our HTTP client."""
+        errlog, self._errlog = self._errlog, None
+        http, self._http = self._http, None
+        if errlog is not None:
+            errlog.close()
+        if http is not None:
+            with contextlib.suppress(Exception):
+                await http.aclose()
 
     def _stderr_tail(self, chars: int = 240) -> str:
         if self._errlog is None:
@@ -305,8 +317,8 @@ class _Server:
         if self.cfg.url:
             from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
-            client = create_mcp_http_client(headers=_expand(self.cfg.headers))
-            return streamable_http_client(_expand(self.cfg.url), http_client=client)
+            self._http = create_mcp_http_client(headers=_expand(self.cfg.headers))
+            return streamable_http_client(_expand(self.cfg.url), http_client=self._http)
 
         from mcp import StdioServerParameters
         from mcp.client.stdio import stdio_client
@@ -316,8 +328,6 @@ class _Server:
             command = sys.executable
         else:
             command = shutil.which(self.cfg.command) or self.cfg.command
-        if self._errlog is not None:
-            self._errlog.close()
         self._errlog = tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace")
         params = StdioServerParameters(
             command=command,

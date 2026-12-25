@@ -14,7 +14,7 @@ export function Transcript({
 }) {
   const end = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    end.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    end.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, [messages, partial]);
 
   return (
@@ -72,7 +72,7 @@ export function Transcript({
                     ))}
                   </div>
                 )}
-                {m.text || <span className="animate-pulse text-slate-500">…</span>}
+                {m.text || (!m.interrupted && <span className="animate-pulse text-slate-500">…</span>)}
                 {m.interrupted && <span className="ml-1 text-[10px] text-rose-300">(interrupted)</span>}
               </div>
             </div>

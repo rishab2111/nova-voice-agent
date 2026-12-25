@@ -188,3 +188,10 @@ async def test_python_command_uses_novas_interpreter_and_reports_stderr(tmp_path
         assert status["crash"]["status"] == "error" and "boom: missing token" in status["crash"]["error"]
     finally:
         await manager.stop()
+
+
+async def test_stop_releases_the_stderr_log(mcp):
+    server = mcp._servers["demo"]
+    errlog = server._errlog
+    await mcp.stop()
+    assert errlog.closed and server._errlog is None

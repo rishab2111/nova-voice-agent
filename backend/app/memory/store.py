@@ -85,6 +85,9 @@ class MemoryStore:
     def __len__(self) -> int:
         return len(self._ids)
 
+    def close(self) -> None:
+        self.db.close()
+
     # ------------------------------------------------------------------ writes
     async def add(self, texts: list[str], kind: Kind, source: str) -> list[int]:
         texts = [t.strip() for t in texts if t.strip()]

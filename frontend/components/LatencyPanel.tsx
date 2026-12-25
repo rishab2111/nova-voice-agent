@@ -5,13 +5,14 @@ import type { TurnMetrics } from "@/lib/voice-client";
 function pct(values: number[], p: number): number | undefined {
   if (!values.length) return undefined;
   const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))];
+  return sorted[Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)] // nearest rank;
 }
 
 const fmt = (v?: number) => (v === undefined ? "—" : `${Math.round(v)} ms`);
 
 export function LatencyPanel({ metrics, endSilenceMs }: { metrics: TurnMetrics[]; endSilenceMs: number }) {
-  const last = metrics[metrics.length - 1];
+  // Interrupted turns never report their stages, so show the latest turn that finished.
+  const last = [...metrics].reverse().find((m) => m.server.first_audio !== undefined) ?? metrics[metrics.length - 1];
   const s = last?.server ?? {};
   const stt = s.stt;
   const recall = s.recall !== undefined ? s.recall - (stt ?? 0) : undefined;
@@ -29,9 +30,9 @@ export function LatencyPanel({ metrics, endSilenceMs }: { metrics: TurnMetrics[]
 
   return (
     <section className="panel">
-      <header className="panel-title">
+      <header className="panel-title gap-2">
         <span>Latency</span>
-        <span className="flex items-center gap-2 text-[11px] text-slate-500">
+        <span className="flex items-center gap-2 text-[11px] tracking-normal whitespace-nowrap text-slate-500 normal-case">
           {s.speculative ? (
             <span
               className="rounded bg-amber-400/15 px-1.5 text-amber-300"
@@ -43,14 +44,14 @@ export function LatencyPanel({ metrics, endSilenceMs }: { metrics: TurnMetrics[]
           endpoint wait {endSilenceMs} ms
         </span>
       </header>
-      <div className="flex items-end gap-6">
+      <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
         <div>
           <div className="text-[11px] uppercase tracking-widest text-slate-500">You stop → Nova speaks</div>
-          <div className="font-mono text-4xl font-semibold text-cyan-300 tabular-nums">
+          <div className="font-mono text-3xl whitespace-nowrap font-semibold text-cyan-300 tabular-nums">
             {fmt(last?.perceivedMs ?? s.first_audio)}
           </div>
         </div>
-        <div className="mb-1 grid grid-cols-2 gap-x-4 font-mono text-xs text-slate-400">
+        <div className="mb-1 grid grid-cols-[auto_auto] gap-x-3 font-mono whitespace-nowrap text-xs text-slate-400">
           <span>p50</span>
           <span className="text-slate-200">{fmt(pct(perceived, 50))}</span>
           <span>p90</span>
